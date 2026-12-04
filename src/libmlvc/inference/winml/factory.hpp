@@ -14,6 +14,7 @@ struct WinMlEngineParams {
     WinMlInitMode initMode{ WinMlInitMode::AppSdk };
     ComputeUnit computeUnit{ ComputeUnit::CPU };
     OnnxExecutionProvider onnxExecutionProvider{ OnnxExecutionProvider::CPU };
+    PowerPreference powerPreference{ PowerPreference::DEFAULT };
     std::shared_ptr<ModelCache> modelCache{};
 };
 

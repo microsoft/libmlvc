@@ -23,6 +23,7 @@ protected:
         ManagerParams managerParams;
         managerParams.computeUnit = GetTestConfig().computeUnit;
         managerParams.sessionPreloadMode = SessionPreloadMode::NONE;
+        managerParams.powerPreference = GetTestConfig().powerPreference;
         managerParams.winmlInitMode = GetTestConfig().winmlInitMode;
 
         auto manager =

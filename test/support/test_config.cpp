@@ -53,6 +53,18 @@ bool ParseComputeUnit(std::string_view value, ComputeUnit& computeUnit)
     return true;
 }
 
+bool ParsePowerPreference(std::string_view value, PowerPreference& preference)
+{
+    auto parsed = StringToPowerPreference(value);
+    if (!parsed) {
+        std::cerr << "Unknown power preference: " << value
+                  << " (expected 'default', 'low-power', or 'high-performance')" << std::endl;
+        return false;
+    }
+    preference = *parsed;
+    return true;
+}
+
 bool ParseWinMlInitMode(std::string_view value, WinMlInitMode& mode)
 {
     auto parsed = StringToWinMlInitMode(value);
@@ -113,6 +125,10 @@ bool ParseTestConfig(std::span<const std::string_view> args)
     if (computeUnit && !ParseComputeUnit(computeUnit, s_testConfig.computeUnit)) {
         return false;
     }
+    const char* powerPreference = GetEnvironmentVariable("LIBMLVC_TEST_POWER_PREFERENCE");
+    if (powerPreference && !ParsePowerPreference(powerPreference, s_testConfig.powerPreference)) {
+        return false;
+    }
     const char* winMlInit = GetEnvironmentVariable("LIBMLVC_TEST_WINML_INIT");
     if (winMlInit && !ParseWinMlInitMode(winMlInit, s_testConfig.winmlInitMode)) {
         return false;
@@ -140,6 +156,15 @@ bool ParseTestConfig(std::span<const std::string_view> args)
             }
             ++i;
             if (!ParseComputeUnit(args[i], s_testConfig.computeUnit)) {
+                return false;
+            }
+        } else if (arg == "--power-preference") {
+            if (i + 1 >= args.size()) {
+                std::cerr << "Missing value for --power-preference" << std::endl;
+                return false;
+            }
+            ++i;
+            if (!ParsePowerPreference(args[i], s_testConfig.powerPreference)) {
                 return false;
             }
         } else if (arg == "--winml-init") {
@@ -172,16 +197,19 @@ bool ParseTestConfig(std::span<const std::string_view> args)
 void PrintTestConfigHelp()
 {
     std::cerr << "Test config options:" << std::endl;
-    std::cerr << "  --mlvc-version <v#.#>  MLVC model version (default: " << s_testConfig.mlvcVersion.ToString() << ")"
-              << std::endl;
-    std::cerr << "  --compute-unit <unit>  Compute unit: auto, cpu, gpu, npu (default: "
+    std::cerr << "  --mlvc-version <v#.#>      MLVC model version (default: " << s_testConfig.mlvcVersion.ToString()
+              << ")" << std::endl;
+    std::cerr << "  --compute-unit <unit>      Compute unit: auto, cpu, gpu, npu (default: "
               << ComputeUnitToString(s_testConfig.computeUnit) << ")" << std::endl;
-    std::cerr << "  --winml-init <mode>    WinML init mode: appsdk, self-contained (default: "
+    std::cerr << "  --power-preference <pref>  Power preference: default, low-power, high-performance (default: "
+              << PowerPreferenceToString(s_testConfig.powerPreference) << ")" << std::endl;
+    std::cerr << "  --winml-init <mode>        WinML init mode: appsdk, self-contained (default: "
               << WinMlInitModeToString(s_testConfig.winmlInitMode) << ")" << std::endl;
-    std::cerr << "  --log-level <level>    Log level: trace, debug, info, warn, error, fatal (default: "
+    std::cerr << "  --log-level <level>        Log level: trace, debug, info, warn, error, fatal (default: "
               << LogLevelToString(s_testConfig.logLevel) << ")" << std::endl;
     std::cerr << "Environment defaults: LIBMLVC_TEST_MLVC_VERSION, LIBMLVC_TEST_COMPUTE_UNIT, "
-                 "LIBMLVC_TEST_WINML_INIT, LIBMLVC_TEST_LOG_LEVEL (CLI overrides environment)"
+                 "LIBMLVC_TEST_POWER_PREFERENCE, LIBMLVC_TEST_WINML_INIT, LIBMLVC_TEST_LOG_LEVEL "
+                 "(CLI overrides environment)"
               << std::endl;
 }
 

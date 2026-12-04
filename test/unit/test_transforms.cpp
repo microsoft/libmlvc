@@ -620,7 +620,8 @@ TEST(UnitTestTransforms, ImageLayoutsPreserveRowStrides)
     constexpr uint16_t sentinel = 0x3555;
     for (const auto [width, height] :
          std::initializer_list<std::pair<int, int>>{ { 2, 2 }, { 16, 4 }, { 34, 6 }, { 66, 6 }, { 960, 540 } }) {
-        SCOPED_TRACE(std::to_string(width) + "x" + std::to_string(height));
+        // Not std::to_string: with it, MSVC 19.52 ARM64 /Qspectre clobbers the packed height, which then reads as 0
+        SCOPED_TRACE(testing::Message() << width << "x" << height);
         const auto bytes = MakeRandomNv12(width, height, random);
         const int sourceStride = width + 6;
         auto padded = std::vector<std::byte>(sourceStride * height * 3 / 2 + 2, std::byte{ 0xa5 });

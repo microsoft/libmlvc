@@ -39,8 +39,8 @@ private:
     WinMlInferenceEngine(const WinMlEngineParams& params);
     expected<void> Initialize(CancelToken cancelToken, const InitializeProgressCallback& progressCallback);
 
-    // Shared session configuration
-    expected<OrtSessionOptionsPtr> CreateConfiguredSessionOptions();
+    // Shared session configuration; NPU_TURBO is applied only to sessions that load a compiled model
+    expected<OrtSessionOptionsPtr> CreateConfiguredSessionOptions(bool loadsCompiledModel);
 
     // Session creation helpers
     expected<InferenceSessionPtr> CreateSessionFromArray(std::string_view name, std::span<const std::byte> modelData,

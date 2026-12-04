@@ -3,10 +3,10 @@
 
 #include "libmlvc/inference/winml/bootstrap.hpp"
 #include "libmlvc/common/logging.hpp"
+#include "libmlvc/common/macros.hpp"
 
 #include <libmlvc/error_codes.hpp>
 
-#include <MddBootstrap.h>
 #include <Windows.h>
 #include <appmodel.h>
 #include <winml/onnxruntime_c_api.h>
@@ -33,10 +33,6 @@
     #error "Windows App SDK version must be at least 1.8"
 #endif
 
-#define WINDOWSAPPSDK_RELEASE_MAJORMINOR \
-    static_cast<uint32_t>((WINDOWSAPPSDK_VERSION_MAJOR << 16) | WINDOWSAPPSDK_VERSION_MINOR)
-#define WINDOWSAPPSDK_RELEASE_VERSION_TAG_W L""
-
 using namespace libmlvc;
 
 namespace libmlvc_winml {
@@ -46,6 +42,15 @@ constexpr std::chrono::milliseconds ASYNC_POLL_INTERVAL{ 100 };  // Polling inte
 constexpr wchar_t WINDOWSAPPSDK_PUBLISHER_ID[] = L"8wekyb3d8bbwe";
 constexpr wchar_t kOnnxRuntimeDllName[] = L"onnxruntime.dll";
 constexpr wchar_t kWinMLDllName[] = L"Microsoft.Windows.AI.MachineLearning.dll";
+
+// Match WinAppSDK's workaround for incorrect OS handling of None: request the caller architecture plus Neutral.
+// PackageDependencyProcessorArchitectures values; appmodel.h declares the enum only for NTDDI_WIN10_CO and later.
+constexpr UINT32 kPackageDependencyArchitectureNeutral = 0x00000001;
+#if defined(MLVC_ARCH_ARM64)
+constexpr UINT32 kPackageDependencyArchitectures = 0x00000010 | kPackageDependencyArchitectureNeutral;
+#elif defined(MLVC_ARCH_X86_64)
+constexpr UINT32 kPackageDependencyArchitectures = 0x00000004 | kPackageDependencyArchitectureNeutral;
+#endif
 
 static PACKAGE_VERSION GetWindowsAppSdkMinVersion()
 {
@@ -61,8 +66,6 @@ static PACKAGE_VERSION GetWindowsAppSdkMinVersion()
 #endif
     return minVersion;
 }
-
-static expected<std::wstring> GetModulePathW(HMODULE hModule);
 
 static const char* ReadyStateToString(WinMLEpReadyState state)
 {
@@ -211,11 +214,8 @@ static expected<std::wstring> FindStaticWindowsAppRuntimeDependency(const std::w
     return make_unexpected(make_error_code(Error::general_failure));
 }
 
-// For packaged apps: resolves the Windows App Runtime framework directory. First checks if the
-// appxmanifest already declares a matching <PackageDependency>. Otherwise falls back to
-// TryCreatePackageDependency + AddPackageDependency to dynamically
-// attach the framework. Returns the runtime directory on success.
-static expected<std::wstring> ResolveWindowsAppRuntimePathForPackagedApp()
+// Reuse a matching manifest dependency, or add the runtime framework to the process package graph.
+static expected<std::wstring> ResolveWindowsAppRuntimePath(bool isPackaged)
 {
     using TryCreatePackageDependencyFn = HRESULT(WINAPI*)(
         PSID user, PCWSTR packageFamilyName, PACKAGE_VERSION minVersion, UINT32 packageDependencyProcessorArchitectures,
@@ -249,10 +249,12 @@ static expected<std::wstring> ResolveWindowsAppRuntimePathForPackagedApp()
 
     // If the appxmanifest already declares a static <PackageDependency> on the
     // matching Windows App Runtime framework, no dynamic AddPackageDependency call is needed
-    if (auto staticPath = FindStaticWindowsAppRuntimeDependency(packageFamilyName, minVersion); staticPath) {
-        s_runtimeDirectory = *staticPath;
-        s_dependencyAdded = true;
-        return s_runtimeDirectory;
+    if (isPackaged) {
+        if (auto staticPath = FindStaticWindowsAppRuntimeDependency(packageFamilyName, minVersion); staticPath) {
+            s_runtimeDirectory = *staticPath;
+            s_dependencyAdded = true;
+            return s_runtimeDirectory;
+        }
     }
 
     HMODULE kernelBase = GetModuleHandleW(L"kernelbase.dll");
@@ -260,6 +262,13 @@ static expected<std::wstring> ResolveWindowsAppRuntimePathForPackagedApp()
         MLVC_LOG_ERROR("GetModuleHandleW(kernelbase.dll) failed (Error: 0x%08lX)",
                        static_cast<unsigned long>(GetLastError()));
         return make_unexpected(make_error_code(Error::general_failure));
+    }
+
+    // WinAppSDK uses this export to detect OS support for unpackaged WinRT activation (Windows 11 24H2+).
+    if (!isPackaged && !GetProcAddress(kernelBase, "TryCreatePackageDependency2")) {
+        MLVC_LOG_ERROR(
+            "WinML AppSdk mode requires Windows 11 24H2 or later for unpackaged apps; use self-contained mode instead");
+        return make_unexpected(make_error_code(Error::unsupported_platform_error));
     }
 
     // otherwise add package dependency here via addPackageDependency in order to be able to use
@@ -278,8 +287,7 @@ static expected<std::wstring> ResolveWindowsAppRuntimePathForPackagedApp()
     }
 
     PWSTR packageDependencyIdRaw = nullptr;
-    HRESULT hr = tryCreatePackageDependency(nullptr, packageFamilyName.c_str(), minVersion,
-                                            0,  // PackageDependencyProcessorArchitectures::None
+    HRESULT hr = tryCreatePackageDependency(nullptr, packageFamilyName.c_str(), minVersion, kPackageDependencyArchitectures,
                                             0,  // PackageDependencyLifetimeKind::Process
                                             nullptr,
                                             0,  // CreatePackageDependencyOptions_None
@@ -305,7 +313,7 @@ static expected<std::wstring> ResolveWindowsAppRuntimePathForPackagedApp()
         return make_unexpected(make_error_code(Error::windows_app_runtime_unavailable_error));
     }
 
-    MLVC_LOG_INFO("Added packaged Windows App Runtime dependency: %ls",
+    MLVC_LOG_INFO("Added Windows App Runtime package dependency: %ls",
                   packageFullName ? packageFullName.get() : L"<unknown>");
 
     if (!packageFullName) {
@@ -321,89 +329,6 @@ static expected<std::wstring> ResolveWindowsAppRuntimePathForPackagedApp()
     s_runtimeDirectory = *runtimeDirectory;
     s_dependencyAdded = true;
     return s_runtimeDirectory;
-}
-
-static expected<void> TryInitializeAppSDKForUnpackagedApp()
-{
-    static std::mutex s_initMutex;
-    static bool s_initialized{};
-
-    std::lock_guard<std::mutex> lock(s_initMutex);
-    if (s_initialized) {
-        return {};
-    }
-
-    PACKAGE_VERSION minVersion = GetWindowsAppSdkMinVersion();
-
-    const MddBootstrapInitializeOptions options =
-        static_cast<MddBootstrapInitializeOptions>(MddBootstrapInitializeOptions_OnNoMatch_ShowUI);
-
-    HModulePtr hBootstrap(LoadLibraryW(L"Microsoft.WindowsAppRuntime.Bootstrap.dll"), [](HMODULE h) {
-        if (h) {
-            FreeLibrary(h);
-        }
-    });
-    if (!hBootstrap) {
-        auto lastError = GetLastError();
-        MLVC_LOG_ERROR("Failed to load Microsoft.WindowsAppRuntime.Bootstrap.dll (Error: 0x%08lX)",
-                       static_cast<unsigned long>(lastError));
-        return make_unexpected(make_error_code(Error::general_failure));
-    }
-
-    auto initialize2 = reinterpret_cast<decltype(&MddBootstrapInitialize2)>(
-        GetProcAddress(hBootstrap.get(), "MddBootstrapInitialize2"));
-    if (!initialize2) {
-        auto lastError = GetLastError();
-        MLVC_LOG_ERROR("Failed to get MddBootstrapInitialize2 from bootstrap DLL (Error: 0x%08lX)",
-                       static_cast<unsigned long>(lastError));
-        return make_unexpected(make_error_code(Error::general_failure));
-    }
-
-    // It's ok to call this multiple times as long as the version paramters are compatible.
-    // So if someone else in Teams also uses windowsappsdk, they can call this too.
-    MLVC_LOG_INFO("MddBootstrapInitialize2: SDK=%d.%d, minVersion=%u.%u.%u.%u, options=0x%04X",
-                  WINDOWSAPPSDK_VERSION_MAJOR, WINDOWSAPPSDK_VERSION_MINOR, minVersion.Major, minVersion.Minor,
-                  minVersion.Build, minVersion.Revision, static_cast<unsigned int>(options));
-    HRESULT hr = initialize2(WINDOWSAPPSDK_RELEASE_MAJORMINOR, WINDOWSAPPSDK_RELEASE_VERSION_TAG_W, minVersion, options);
-
-    if (FAILED(hr)) {
-        MLVC_LOG_ERROR("Failed to initialize Windows App SDK bootstrapper (HRESULT: 0x%08lX)",
-                       static_cast<unsigned long>(hr));
-        return make_unexpected(make_error_code(Error::windows_app_runtime_unavailable_error));
-    }
-
-    s_initialized = true;
-    return {};
-}
-
-static expected<std::wstring> GetUnpackagedWindowsAppSdkRuntimeDir()
-{
-    constexpr wchar_t kWindowsAppRuntimeDllName[] = L"Microsoft.WindowsAppRuntime.dll";
-
-    HModulePtr hWinAppRuntime(LoadLibraryW(kWindowsAppRuntimeDllName), [](HMODULE h) {
-        if (h) {
-            FreeLibrary(h);
-        }
-    });
-    if (!hWinAppRuntime) {
-        auto lastError = GetLastError();
-        MLVC_LOG_ERROR("Failed to load %ls (Error: 0x%08lX)", kWindowsAppRuntimeDllName,
-                       static_cast<unsigned long>(lastError));
-        return make_unexpected(make_error_code(Error::general_failure));
-    }
-
-    auto modulePath = GetModulePathW(hWinAppRuntime.get());
-    if (!modulePath) return make_unexpected(modulePath.error());
-
-    auto lastSeparator = modulePath->find_last_of(L"\\/");
-    if (lastSeparator == std::wstring::npos) {
-        MLVC_LOG_ERROR("Invalid module path format for %ls: %ls", kWindowsAppRuntimeDllName, modulePath->c_str());
-        return make_unexpected(make_error_code(Error::general_failure));
-    }
-
-    std::wstring runtimeDir = modulePath->substr(0, lastSeparator);
-    MLVC_LOG_INFO("Windows App SDK runtime directory: %ls", runtimeDir.c_str());
-    return runtimeDir;
 }
 
 static expected<std::wstring> GetModulePathW(HMODULE hModule)
@@ -486,15 +411,7 @@ static expected<std::wstring> ResolveDllDir(WinMlInitMode mode)
 
     // AppSdk mode: bootstrap WindowsAppRuntime and discover its framework directory.
     bool isPackaged = IsPackagedApp();
-    expected<std::wstring> appSdkPath = make_unexpected(make_error_code(Error::general_failure));
-    if (isPackaged) {
-        appSdkPath = ResolveWindowsAppRuntimePathForPackagedApp();
-    } else {
-        if (auto initResult = TryInitializeAppSDKForUnpackagedApp(); !initResult) {
-            return make_unexpected(initResult.error());
-        }
-        appSdkPath = GetUnpackagedWindowsAppSdkRuntimeDir();
-    }
+    auto appSdkPath = ResolveWindowsAppRuntimePath(isPackaged);
     if (!appSdkPath) {
         MLVC_LOG_ERROR("Failed to initialize Windows App SDK: %s", appSdkPath.error().message().c_str());
         return make_unexpected(appSdkPath.error());
@@ -575,6 +492,15 @@ expected<LoadedWinMlModules> LoadWinMlModules(WinMlInitMode mode, const Initiali
     auto hWinML = LoadDllFromDir(dir, kWinMLDllName);
     if (!hWinML) {
         return make_unexpected(hWinML.error());
+    }
+
+    // Windows ML can finish Store installs after all its handles are released; unloading it first crashes the process.
+    HMODULE pinnedWinMl = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                            reinterpret_cast<LPCWSTR>(hWinML->get()), &pinnedWinMl)) {
+        const auto lastError = GetLastError();
+        MLVC_LOG_ERROR("Failed to pin Windows ML (Error: 0x%08lX)", static_cast<unsigned long>(lastError));
+        return make_unexpected(make_error_code(Error::model_init_error));
     }
 
     LoadedWinMlModules result;

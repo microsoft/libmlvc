@@ -538,6 +538,7 @@ protected:
         // To speed up tests, disable session preloading
         m_managerParams.computeUnit = GetTestConfig().computeUnit;
         m_managerParams.sessionPreloadMode = SessionPreloadMode::NONE;
+        m_managerParams.powerPreference = GetTestConfig().powerPreference;
         m_managerParams.winmlInitMode = GetTestConfig().winmlInitMode;
     }
 

@@ -449,6 +449,42 @@ inline expected<SessionPreloadMode> StringToSessionPreloadMode(std::string_view 
     return make_error_code(Error::invalid_argument);
 }
 
+/// Inference speed/power preference; ignored where unsupported. Values are append-only.
+enum struct PowerPreference {
+    DEFAULT = 0,           ///< Uses the backend's default policy.
+    LOW_POWER = 1,         ///< Favors power savings over speed.
+    HIGH_PERFORMANCE = 2,  ///< Favors speed; may increase power, CPU use, and tail latency.
+};
+
+/// Returns the string name of a power preference.
+inline const char* PowerPreferenceToString(PowerPreference preference)
+{
+    switch (preference) {
+    case PowerPreference::DEFAULT:
+        return "default";
+    case PowerPreference::LOW_POWER:
+        return "low-power";
+    case PowerPreference::HIGH_PERFORMANCE:
+        return "high-performance";
+    }
+    return "unknown";
+}
+
+/// Parses `default`, `low-power`, or `high-performance` as a power preference.
+inline expected<PowerPreference> StringToPowerPreference(std::string_view value)
+{
+    if (value == "default") {
+        return PowerPreference::DEFAULT;
+    }
+    if (value == "low-power") {
+        return PowerPreference::LOW_POWER;
+    }
+    if (value == "high-performance") {
+        return PowerPreference::HIGH_PERFORMANCE;
+    }
+    return make_error_code(Error::invalid_argument);
+}
+
 /// Windows ML runtime deployment mode.
 enum struct WinMlInitMode {
     AppSdk,         ///< Uses Windows App SDK deployment.
@@ -532,6 +568,7 @@ struct ManagerParams {
                                                   ///< folder in the `models*` folders inside it.
     bool enableModelCache{ true };                ///< Enables persistent caching of compiled inference models.
     SessionPreloadMode sessionPreloadMode{ SessionPreloadMode::AT_INIT };  ///< How inference sessions are preloaded.
+    PowerPreference powerPreference{ PowerPreference::DEFAULT };           ///< Speed/power trade-off.
     WinMlInitMode winmlInitMode{ WinMlInitMode::AppSdk };  ///< Windows ML deployment mode; ignored outside Windows.
 };
 
@@ -550,6 +587,7 @@ struct Capabilities {
 struct ManagerInfo {
     bool enableModelCache{};                  ///< Whether model caching is enabled.
     SessionPreloadMode sessionPreloadMode{};  ///< How inference sessions are preloaded.
+    PowerPreference powerPreference{};        ///< Requested speed/power trade-off.
 
     InferenceBackend inferenceBackend{ InferenceBackend::WINDOWSML };  ///< Initialized inference backend.
     ModelType modelType{ ModelType::UNKNOWN };                         ///< Loaded model format.

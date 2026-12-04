@@ -193,7 +193,6 @@ set_target_properties(
         OUTPUT_NAME mlvc
         VERSION ${PROJECT_VERSION}
         SOVERSION ${PROJECT_VERSION_MAJOR}
-        TRANSITIVE_LINK_PROPERTIES LIBMLVC_RUNTIME_FILES
         CXX_VISIBILITY_PRESET hidden
         VISIBILITY_INLINES_HIDDEN ON
         POSITION_INDEPENDENT_CODE ON
@@ -214,34 +213,6 @@ target_sources(
 )
 target_link_libraries(libmlvc PRIVATE ${LIBMLVC_PRIVATE_LINK_LIBRARIES})
 
-if(WIN32)
-    get_target_property(
-        _windowsappsdk_runtime_files
-        WindowsAppSdk::WindowsAppSdk
-        WINDOWSAPPSDK_RUNTIME_FILES
-    )
-    if(NOT _windowsappsdk_runtime_files AND WINDOWSAPPSDK_BOOTSTRAP_DLL)
-        set(_windowsappsdk_runtime_files "${WINDOWSAPPSDK_BOOTSTRAP_DLL}")
-    endif()
-    if(_windowsappsdk_runtime_files)
-        set(_libmlvc_install_runtime_files "")
-        foreach(_runtime_file IN LISTS _windowsappsdk_runtime_files)
-            get_filename_component(_runtime_name "${_runtime_file}" NAME)
-            list(
-                APPEND _libmlvc_install_runtime_files
-                "$<INSTALL_PREFIX>/bin/${_runtime_name}"
-            )
-        endforeach()
-        set_target_properties(
-            libmlvc
-            PROPERTIES
-                LIBMLVC_RUNTIME_FILES "${_windowsappsdk_runtime_files}"
-                INTERFACE_LIBMLVC_RUNTIME_FILES
-                    "$<BUILD_INTERFACE:${_windowsappsdk_runtime_files}>$<INSTALL_INTERFACE:${_libmlvc_install_runtime_files}>"
-        )
-    endif()
-endif()
-
 # ---------------------------------------------------------------------------
 # Install
 # ---------------------------------------------------------------------------
@@ -256,12 +227,6 @@ if(PROJECT_IS_TOP_LEVEL)
         ${CMAKE_CURRENT_BINARY_DIR}/libmlvcConfigVersion.cmake
         COMPATIBILITY SameMinorVersion
     )
-    if(WIN32)
-        install(
-            FILES "$<TARGET_PROPERTY:libmlvc,LIBMLVC_RUNTIME_FILES>"
-            DESTINATION bin
-        )
-    endif()
     install(TARGETS libmlvc EXPORT libmlvcTargets FILE_SET public_headers)
     install(
         EXPORT libmlvcTargets

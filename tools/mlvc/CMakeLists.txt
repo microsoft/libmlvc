@@ -27,11 +27,7 @@ target_link_libraries(mlvc PRIVATE libmlvc libmlvc_support Boost::json)
 
 set(MLVC_TOOL_RUNTIME_FILES)
 if(WIN32)
-    list(
-        APPEND MLVC_TOOL_RUNTIME_FILES
-        "$<TARGET_RUNTIME_DLLS:mlvc>"
-        "$<TARGET_PROPERTY:mlvc,LIBMLVC_RUNTIME_FILES>"
-    )
+    list(APPEND MLVC_TOOL_RUNTIME_FILES "$<TARGET_RUNTIME_DLLS:mlvc>")
 endif()
 
 if(MLVC_TOOL_RUNTIME_FILES)
@@ -39,7 +35,8 @@ if(MLVC_TOOL_RUNTIME_FILES)
         TARGET mlvc
         POST_BUILD
         COMMAND
-            "$<$<BOOL:$<JOIN:${MLVC_TOOL_RUNTIME_FILES},>>:${CMAKE_COMMAND};-E;copy_if_different;${MLVC_TOOL_RUNTIME_FILES};$<TARGET_FILE_DIR:mlvc>>"
+            ${CMAKE_COMMAND} -E copy -t "$<TARGET_FILE_DIR:mlvc>"
+            "${MLVC_TOOL_RUNTIME_FILES}"
         COMMAND_EXPAND_LISTS
         COMMENT "Copying runtime libraries next to mlvc"
         VERBATIM

@@ -245,6 +245,7 @@ void PrintManagerInfo(const ManagerInfo& config)
         std::cerr << ", model_cache";
     }
     std::cerr << ", session_preload " << SessionPreloadModeToString(config.sessionPreloadMode);
+    std::cerr << ", power_preference " << PowerPreferenceToString(config.powerPreference);
     if (config.inferenceBackend == InferenceBackend::WINDOWSML) {
         if (!config.windowsAppRuntimeVersion.empty()) {
             std::cerr << ", app_runtime " << config.windowsAppRuntimeVersion;
