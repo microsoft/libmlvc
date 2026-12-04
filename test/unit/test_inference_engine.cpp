@@ -5,6 +5,7 @@
 #include "libmlvc/common/macros.hpp"
 #include "libmlvc/common/platform_names.hpp"
 #include "libmlvc/common/tar.hpp"
+#include "libmlvc/common/utils.hpp"
 #include "libmlvc/inference/interface.hpp"
 #include "libmlvc/inference/model_cache.hpp"
 #include "support/test_config.hpp"
@@ -92,7 +93,9 @@ expected<TestModel> LoadTestModel(const InferenceEngineInfo& info)
     return model;
 }
 
-expected<std::unique_ptr<IInferenceEngine>> MakeEngine(ComputeUnit computeUnit, std::shared_ptr<ModelCache> modelCache)
+expected<std::unique_ptr<IInferenceEngine>>
+MakeEngine(ComputeUnit computeUnit, std::shared_ptr<ModelCache> modelCache,
+           [[maybe_unused]] PowerPreference powerPreference = GetTestConfig().powerPreference)
 {
     if (computeUnit == ComputeUnit::AUTO) {
         computeUnit = HasSupportedNpu() ? ComputeUnit::NPU : ComputeUnit::GPU;
@@ -110,6 +113,7 @@ expected<std::unique_ptr<IInferenceEngine>> MakeEngine(ComputeUnit computeUnit, 
         params.onnxExecutionProvider =
             computeUnit == ComputeUnit::NPU ? OnnxExecutionProvider::OPENVINO : OnnxExecutionProvider::DIRECTML;
     }
+    params.powerPreference = powerPreference;
     params.modelCache = std::move(modelCache);
     return MakeWinMlEngine(params);
 #elif defined(MLVC_PLATFORM_APPLE)
@@ -466,6 +470,39 @@ TEST_F(UnitTestInferenceEngine, ModelCacheLifecycle)
         ASSERT_TRUE(session) << session.error().message();
         EXPECT_EQ(RunSession(*session.value()), std::error_code{});
     }
+}
+
+TEST_F(UnitTestInferenceEngine, PowerPreferencesShareCompiledModels)
+{
+    if (!SupportsModelCache(s_engine->GetInfo())) {
+        GTEST_SKIP() << "The inference engine has no model cache";
+    }
+    const auto prepared = PrepareModelCache();
+    ASSERT_TRUE(prepared) << prepared.error().message();
+    ASSERT_TRUE(prepared.value());
+    const auto compiledFiles = CachedFiles();
+
+    // Only one engine can register the NPU execution provider at a time, so replace the suite's engine meanwhile
+    const auto computeUnit = s_engine->GetInfo().computeUnit;
+    s_engine.reset();
+    const auto restoreEngine = ScopeExit{ [computeUnit]() noexcept {
+        if (auto engine = MakeEngine(computeUnit, s_cache)) {
+            s_engine = std::move(engine.value());
+        }
+    } };
+
+    for (const auto preference :
+         { PowerPreference::DEFAULT, PowerPreference::LOW_POWER, PowerPreference::HIGH_PERFORMANCE }) {
+        SCOPED_TRACE(PowerPreferenceToString(preference));
+        auto engine = MakeEngine(computeUnit, s_cache, preference);
+        ASSERT_TRUE(engine) << engine.error().message();
+        const auto validated = engine.value()->ValidateModelCache(kCacheKey);
+        ASSERT_TRUE(validated) << validated.error().message();
+        auto session = engine.value()->CreateSession(m_model.m_name, {}, {}, kCacheKey, m_model.m_functionName);
+        ASSERT_TRUE(session) << session.error().message();
+        EXPECT_EQ(RunSession(*session.value()), std::error_code{});
+    }
+    EXPECT_EQ(CachedFiles(), compiledFiles);
 }
 
 TEST_F(UnitTestInferenceEngine, ModelCacheFailuresReturnErrors)

@@ -77,6 +77,12 @@ expected<int> CommonArguments::Parse(std::span<std::string_view> args)
         auto ret = ParseValue(args.subspan(1), sessionPreloadMode);
         if (!ret) return ret.error();
         return 1 + ret.value();
+    } else if (args[0] == "--power-preference") {
+        auto ret = ParseValue(args.subspan(1), powerPreference);
+        if (!ret) {
+            return ret.error();
+        }
+        return 1 + ret.value();
     } else if (args[0] == "--winml-init") {
         auto ret = ParseValue(args.subspan(1), winmlInitMode);
         if (!ret) return ret.error();
@@ -118,6 +124,9 @@ void CommonArguments::PrintHelpImpl()
     std::cerr << "  --session-preload-mode          When to preload inference sessions: at-init, on-first-use, "
                  "none (default: "
               << SessionPreloadModeToString(sessionPreloadMode) << ")\n";
+    std::cerr << "  --power-preference              Speed/power trade-off: default, low-power, high-performance "
+                 "(default: "
+              << PowerPreferenceToString(powerPreference) << ")\n";
     std::cerr << "  --winml-init                    WinML init mode: appsdk, self-contained (default: "
               << WinMlInitModeToString(winmlInitMode) << ")\n";
     std::cerr << "  --log-level                     Specify log level: trace, debug, info, warn, error, fatal "
@@ -213,6 +222,22 @@ expected<int> CommonArguments::ParseValue(std::span<std::string_view> args, Sess
     if (!parsed) {
         std::cerr << "Unknown value for --session-preload-mode (" << args[0]
                   << "), expected 'at-init', 'on-first-use' or 'none'" << std::endl;
+        return make_error_code(Error::command_line_parse_error);
+    }
+    output = *parsed;
+    return 1;
+}
+
+expected<int> CommonArguments::ParseValue(std::span<std::string_view> args, PowerPreference& output)
+{
+    if (args.empty()) {
+        std::cerr << "Missing value for --power-preference" << std::endl;
+        return make_error_code(Error::command_line_parse_error);
+    }
+    auto parsed = StringToPowerPreference(args[0]);
+    if (!parsed) {
+        std::cerr << "Unknown value for --power-preference (" << args[0]
+                  << "), expected 'default', 'low-power' or 'high-performance'" << std::endl;
         return make_error_code(Error::command_line_parse_error);
     }
     output = *parsed;
@@ -529,6 +554,7 @@ void BenchmarkArguments::Save(const std::filesystem::path& filename) const
     root["cache_dir"] = cacheDir.string();
     root["enable_model_cache"] = enableModelCache;
     root["session_preload_mode"] = SessionPreloadModeToString(sessionPreloadMode);
+    root["power_preference"] = PowerPreferenceToString(powerPreference);
     boost::json::array clips;
     for (const auto& input : inputs) {
         clips.push_back({ { "path", input.path.string() }, { "width", input.width }, { "height", input.height } });

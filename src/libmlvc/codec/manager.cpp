@@ -185,6 +185,7 @@ MlvcManagerImpl::MlvcManagerImpl(const ManagerParams& params)
     , m_info{
         .enableModelCache = params.enableModelCache,
         .sessionPreloadMode = params.sessionPreloadMode,
+        .powerPreference = params.powerPreference,
     }
 {
     if (m_params.cacheDir.empty()) {
@@ -211,9 +212,10 @@ expected<void> MlvcManagerImpl::Initialize(const std::filesystem::path& bundlesD
 
     MLVC_LOG_INFO(
         "Initializing MlvcManager from bundles dir: compute_unit=%s, enable_model_cache=%d, "
-        "session_preload_mode=%s, versions=[%s]",
+        "session_preload_mode=%s, power_preference=%s, versions=[%s]",
         ComputeUnitToString(m_params.computeUnit), m_params.enableModelCache,
-        SessionPreloadModeToString(m_params.sessionPreloadMode), MlvcVersions2Str(selectedVersions).c_str());
+        SessionPreloadModeToString(m_params.sessionPreloadMode), PowerPreferenceToString(m_params.powerPreference),
+        MlvcVersions2Str(selectedVersions).c_str());
 
     if (!IsPlatformSupported()) {
         MLVC_LOG_ERROR("Platform is not supported for MLVC");
@@ -252,9 +254,10 @@ expected<void> MlvcManagerImpl::Initialize(std::span<const std::span<const std::
         return make_error_code(Error::invalid_argument);
     }
     MLVC_LOG_INFO(
-        "Initializing MlvcManager from blobs: compute_unit=%s, enable_model_cache=%d, session_preload_mode=%s",
+        "Initializing MlvcManager from blobs: compute_unit=%s, enable_model_cache=%d, session_preload_mode=%s, "
+        "power_preference=%s",
         ComputeUnitToString(m_params.computeUnit), m_params.enableModelCache,
-        SessionPreloadModeToString(m_params.sessionPreloadMode));
+        SessionPreloadModeToString(m_params.sessionPreloadMode), PowerPreferenceToString(m_params.powerPreference));
 
     if (!IsPlatformSupported()) {
         MLVC_LOG_ERROR("Platform is not supported for MLVC");
@@ -438,6 +441,7 @@ expected<void> MlvcManagerImpl::InitInferenceEngine(CancelToken cancelToken,
         .initMode = m_params.winmlInitMode,
         .computeUnit = computeUnit,
         .onnxExecutionProvider = ResolveOnnxExecutionProvider(computeUnit),
+        .powerPreference = m_params.powerPreference,
         .modelCache = m_modelCache,
     };
     auto engine = MakeWinMlEngine(engineParams, cancelToken, progressCallback);

@@ -157,6 +157,7 @@ protected:
     {
         m_managerParams.computeUnit = GetTestConfig().computeUnit;
         m_managerParams.sessionPreloadMode = SessionPreloadMode::NONE;
+        m_managerParams.powerPreference = GetTestConfig().powerPreference;
         m_managerParams.winmlInitMode = GetTestConfig().winmlInitMode;
     }
 
@@ -507,6 +508,32 @@ TEST_F(ManagerTests, CreatesSessionsInBackground)
         const auto again = manager->GetInferenceSession(m_mlvcVersion, modelId.value(), ModelPartId::DECODER);
         ASSERT_TRUE(again) << again.error().message();
         EXPECT_EQ(again.value(), session.value());
+    }
+}
+
+TEST_F(ManagerTests, CodecsRunWithPowerPreferences)
+{
+    for (const auto preference : { PowerPreference::LOW_POWER, PowerPreference::HIGH_PERFORMANCE }) {
+        SCOPED_TRACE(PowerPreferenceToString(preference));
+        auto params = m_managerParams;
+        params.powerPreference = preference;
+        auto manager = MlvcManager::CreateFromDirectory(params, {}, std::array{ m_mlvcVersion });
+        ASSERT_TRUE(manager) << manager.error().message();
+        EXPECT_EQ(manager.value().GetInfo().powerPreference, preference);
+
+        auto config = manager.value().GetDefaultEncoderConfig(m_mlvcVersion);
+        ASSERT_TRUE(config) << config.error().message();
+        config.value().SetSize(320, 180);
+        auto encoder = manager.value().CreateEncoder(config.value());
+        ASSERT_TRUE(encoder) << encoder.error().message();
+        auto decoder = manager.value().CreateDecoder();
+        ASSERT_TRUE(decoder) << decoder.error().message();
+
+        const auto frameBytes = std::vector<std::byte>(320 * 180 * 3 / 2, std::byte{ 128 });
+        auto encoded = encoder.value().Encode(Nv12FrameView{ 320, 180, frameBytes });
+        ASSERT_TRUE(encoded) << encoded.error().message();
+        auto decoded = decoder.value().Decode(encoded.value().bitStream);
+        ASSERT_TRUE(decoded) << decoded.error().message();
     }
 }
 

@@ -175,6 +175,17 @@ SessionPreloadMode SessionPreloadModeFromString(const std::string& s)
     return SessionPreloadMode::AT_INIT;
 }
 
+PowerPreference PowerPreferenceFromString(const std::string& s)
+{
+    if (const auto preference = StringToPowerPreference(s)) {
+        return preference.value();
+    }
+    if (!s.empty()) {
+        std::cerr << "Warning: Unknown PowerPreference '" << s << "', defaulting to DEFAULT\n";
+    }
+    return PowerPreference::DEFAULT;
+}
+
 InferenceBackend InferenceBackendFromString(const std::string& s)
 {
     if (s == "coreml") return InferenceBackend::COREML;
@@ -289,6 +300,7 @@ void tag_invoke(boost::json::value_from_tag, boost::json::value& jv, const Manag
     jv = {
         { "enable_model_cache", c.enableModelCache },
         { "session_preload_mode", SessionPreloadModeToString(c.sessionPreloadMode) },
+        { "power_preference", PowerPreferenceToString(c.powerPreference) },
         { "inference_backend", InferenceBackendToString(c.inferenceBackend) },
         { "model_type", ModelTypeToString(c.modelType) },
         { "compute_unit", ComputeUnitToString(c.computeUnit) },
@@ -476,6 +488,7 @@ tag_invoke(const boost::json::try_value_to_tag<ManagerInfo>&, const boost::json:
     return ManagerInfo{
         .enableModelCache = GetBool(obj, "enable_model_cache"),
         .sessionPreloadMode = SessionPreloadModeFromString(GetString(obj, "session_preload_mode")),
+        .powerPreference = PowerPreferenceFromString(GetString(obj, "power_preference")),
         .inferenceBackend = InferenceBackendFromString(GetString(obj, "inference_backend")),
         .modelType = ModelTypeFromString(GetString(obj, "model_type")),
         .computeUnit = ComputeUnitFromString(GetString(obj, "compute_unit")),

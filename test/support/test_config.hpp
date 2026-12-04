@@ -12,6 +12,7 @@ namespace libmlvc {
 struct TestConfig {
     MlvcVersion mlvcVersion;
     ComputeUnit computeUnit = ComputeUnit::NPU;
+    PowerPreference powerPreference = PowerPreference::DEFAULT;
     WinMlInitMode winmlInitMode = WinMlInitMode::AppSdk;
     LogLevel logLevel = LogLevel::Warn;
 };

@@ -22,8 +22,5 @@ vcpkg_cmake_install()
 vcpkg_cmake_config_fixup(PACKAGE_NAME libmlvc CONFIG_PATH share/cmake/libmlvc)
 
 file(REMOVE_RECURSE "${CURRENT_PACKAGES_DIR}/debug/include")
-if(VCPKG_LIBRARY_LINKAGE STREQUAL "static")
-    set(VCPKG_POLICY_DLLS_IN_STATIC_LIBRARY enabled)
-endif()
 
 vcpkg_install_copyright(FILE_LIST "${SOURCE_PATH}/LICENSE")

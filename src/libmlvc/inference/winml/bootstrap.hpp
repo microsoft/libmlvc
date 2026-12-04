@@ -70,8 +70,8 @@ struct LoadedWinMlModules {
 };
 
 // Loads onnxruntime.dll and Microsoft.Windows.AI.MachineLearning.dll.
-//   AppSdk:        bootstrap WindowsAppRuntime (MddBootstrap / dynamic package dependency) and
-//                  load both DLLs from the resolved framework package directory.
+//   AppSdk:        load both DLLs from the WindowsAppRuntime framework, attaching it if needed.
+//                  Unpackaged apps require Windows 11 24H2 or later.
 //   SelfContained: load both DLLs from the calling module's directory, without bootstrapping
 //                  WindowsAppRuntime. The host is responsible for deploying both files alongside
 //                  the binary.

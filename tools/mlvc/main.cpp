@@ -60,6 +60,7 @@ expected<MlvcManager> CreateManager(const CommonArguments& args, InitializeProgr
         .cacheDir = args.cacheDir,
         .enableModelCache = args.enableModelCache,
         .sessionPreloadMode = args.sessionPreloadMode,
+        .powerPreference = args.powerPreference,
         .winmlInitMode = args.winmlInitMode,
     };
 

@@ -201,9 +201,11 @@ WinMlInferenceEngine::Create(const WinMlEngineParams& params, CancelToken cancel
 
 expected<void> WinMlInferenceEngine::Initialize(CancelToken cancelToken, const InitializeProgressCallback& progressCallback)
 {
-    MLVC_LOG_INFO("Initializing WindowsML: compute_unit=%s, onnx_execution_provider=%s, init_mode=%s",
-                  ComputeUnitToString(m_params.computeUnit),
-                  OnnxExecutionProviderToString(m_params.onnxExecutionProvider), WinMlInitModeToString(m_params.initMode));
+    MLVC_LOG_INFO(
+        "Initializing WindowsML: compute_unit=%s, onnx_execution_provider=%s, init_mode=%s, "
+        "power_preference=%s",
+        ComputeUnitToString(m_params.computeUnit), OnnxExecutionProviderToString(m_params.onnxExecutionProvider),
+        WinMlInitModeToString(m_params.initMode), PowerPreferenceToString(m_params.powerPreference));
 
     auto modulesResult = LoadWinMlModules(m_params.initMode, progressCallback);
     if (!modulesResult) {
@@ -436,6 +438,11 @@ expected<void> WinMlInferenceEngine::Initialize(CancelToken cancelToken, const I
                   m_info.onnxRuntimeEpVersion.empty() ? "N/A" : m_info.onnxRuntimeEpVersion.c_str(),
                   m_info.driverVersion.empty() ? "N/A" : m_info.driverVersion.c_str(),
                   m_info.driverDate.empty() ? "N/A" : m_info.driverDate.c_str(), m_envHash.c_str());
+    if (m_params.powerPreference == PowerPreference::HIGH_PERFORMANCE
+        && m_params.onnxExecutionProvider == OnnxExecutionProvider::OPENVINO
+        && m_hwDeviceType == OrtHardwareDeviceType_NPU && !UsesModelCache()) {
+        MLVC_LOG_WARN("NPU turbo needs the model cache; high-performance has no effect without it");
+    }
     return {};
 }
 
@@ -514,7 +521,7 @@ expected<bool> WinMlInferenceEngine::PrepareModelCache(std::string_view name, st
     return true;
 }
 
-expected<OrtSessionOptionsPtr> WinMlInferenceEngine::CreateConfiguredSessionOptions()
+expected<OrtSessionOptionsPtr> WinMlInferenceEngine::CreateConfiguredSessionOptions(bool loadsCompiledModel)
 {
     const char* ortProviderName = OnnxExecutionProviderToOrtName(m_params.onnxExecutionProvider);
 
@@ -564,9 +571,26 @@ expected<OrtSessionOptionsPtr> WinMlInferenceEngine::CreateConfiguredSessionOpti
         std::vector<const char*> optionKeys;
         std::vector<const char*> optionValues;
         if (m_params.onnxExecutionProvider == OnnxExecutionProvider::QNN && m_hwDeviceType == OrtHardwareDeviceType_NPU) {
-            optionKeys = { "htp_performance_mode", "htp_graph_finalization_optimization_mode",
-                           "enable_htp_shared_memory_allocator" };
-            optionValues = { "burst", "3", "1" };
+            optionKeys = { "htp_graph_finalization_optimization_mode", "enable_htp_shared_memory_allocator" };
+            optionValues = { "3", "1" };
+            if (m_params.powerPreference == PowerPreference::LOW_POWER) {
+                optionKeys.push_back("htp_performance_mode");
+                optionValues.push_back("power_saver");
+            } else if (m_params.powerPreference == PowerPreference::HIGH_PERFORMANCE) {
+                // Burst enables CPU polling.
+                optionKeys.push_back("htp_performance_mode");
+                optionValues.push_back("burst");
+            }
+        } else if (m_params.onnxExecutionProvider == OnnxExecutionProvider::OPENVINO
+                   && m_hwDeviceType == OrtHardwareDeviceType_NPU) {
+            if (m_params.powerPreference == PowerPreference::LOW_POWER) {
+                optionKeys.push_back("load_config");
+                optionValues.push_back(R"({"NPU":{"WORKLOAD_TYPE":"EFFICIENT"}})");
+            } else if (m_params.powerPreference == PowerPreference::HIGH_PERFORMANCE && loadsCompiledModel) {
+                // Turbo also changes the compiled model, which older drivers can't load; apply it only when loading.
+                optionKeys.push_back("load_config");
+                optionValues.push_back(R"({"NPU":{"NPU_TURBO":"YES"}})");
+            }
         }
 
         if (optionKeys.size() != optionValues.size()) {
@@ -596,7 +620,7 @@ WinMlInferenceEngine::CreateSessionFromArray(std::string_view name, std::span<co
         return make_error_code(Error::invalid_argument);
     }
 
-    auto sessionOptionsResult = CreateConfiguredSessionOptions();
+    auto sessionOptionsResult = CreateConfiguredSessionOptions(/*loadsCompiledModel=*/false);
     if (!sessionOptionsResult) {
         return sessionOptionsResult.error();
     }
@@ -657,7 +681,7 @@ WinMlInferenceEngine::CreateSessionFromCache(std::string_view name, std::span<co
 expected<InferenceSessionPtr> WinMlInferenceEngine::CreateSessionFromDisk(std::string_view name,
                                                                           const std::filesystem::path& modelPath)
 {
-    auto sessionOptionsResult = CreateConfiguredSessionOptions();
+    auto sessionOptionsResult = CreateConfiguredSessionOptions(/*loadsCompiledModel=*/true);
     if (!sessionOptionsResult) {
         return sessionOptionsResult.error();
     }
@@ -689,7 +713,7 @@ expected<void> WinMlInferenceEngine::CompileModelToEpContext(std::string_view na
                                                              const std::map<std::string, std::span<const std::byte>>& weightsData,
                                                              const std::filesystem::path& modelPath)
 {
-    auto sessionOptionsResult = CreateConfiguredSessionOptions();
+    auto sessionOptionsResult = CreateConfiguredSessionOptions(/*loadsCompiledModel=*/false);
     if (!sessionOptionsResult) {
         MLVC_LOG_ERROR("[%.*s] Failed to configure EP context compilation: %s:%d (%s)", static_cast<int>(name.size()),
                        name.data(), sessionOptionsResult.error().category().name(),

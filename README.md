@@ -44,8 +44,9 @@ installed executable is on `PATH`; otherwise, invoke `./install/<preset>/bin/mlv
 for built-in help.
 
 By default, `mlvc` uses the NPU and loads model bundles from `./data/model_bundles`. Pass
-`--compute-unit` to select `auto`, `cpu`, `gpu`, or `npu`. Set
-`LIBMLVC_MODEL_BUNDLES_DIR` to change the default, or pass `--model-bundles-dir` for one invocation.
+`--compute-unit` to select `auto`, `cpu`, `gpu`, or `npu`, and `--power-preference` to select
+`default`, `low-power`, or `high-performance`.
+Override the bundle directory with `LIBMLVC_MODEL_BUNDLES_DIR` or `--model-bundles-dir`.
 The `benchmark`, `validate`, and `interop` commands load test data from `./data/test_data` by default.
 Set `LIBMLVC_TEST_DATA_DIR` to change it.
 All relative paths resolve from the current working directory.
@@ -152,7 +153,8 @@ move-only. See the [public header](include/libmlvc/libmlvc.hpp) for the complete
 
 Use `CreateFromDirectory()` to load model bundles from disk, or `CreateFromBlobs()` when the bundle
 bytes are already in memory. `ManagerParams{}` requests NPU execution; set `computeUnit` to select
-another execution path. With an empty bundle directory, `CreateFromDirectory()` uses the
+another execution path. `powerPreference` requests a speed/power trade-off where supported.
+With an empty bundle directory, `CreateFromDirectory()` uses the
 `LIBMLVC_MODEL_BUNDLES_DIR` environment variable when set, otherwise `./data/model_bundles` relative
 to the current working directory. Unless versions are provided, `CreateFromDirectory()` loads the
 version returned by `GetDefaultModelVersion()`.
@@ -231,7 +233,7 @@ const int parsedHeight = frameData->DisplayHeight();
 - CMake 3.30+ (4.2+ for Visual Studio 2026)
 - A C++20 toolchain
 - Windows: Visual Studio with the C++ workload, the MSVC Spectre-mitigated libraries for the target
-  architecture, Windows SDK, and Windows App Runtime 1.8
+  architecture, Windows SDK, and Windows App Runtime 2.4.0
 - macOS: Xcode, or the Command Line Tools with Ninja
 
 ### Clone
@@ -265,6 +267,7 @@ ctest --preset win-x64-release
 ```
 
 Tests use the NPU by default; set `LIBMLVC_TEST_COMPUTE_UNIT` to `auto`, `cpu`, `gpu`, or `npu` to override it.
+Set `LIBMLVC_TEST_POWER_PREFERENCE` to `default`, `low-power`, or `high-performance`.
 
 Use the corresponding presets for other platforms and configurations. List all available presets
 with:
