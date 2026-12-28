@@ -5,6 +5,7 @@
 #include "libmlvc/common/fp16.hpp"
 #include "libmlvc/common/tensor.hpp"
 #include "libmlvc/inference/interface.hpp"
+#include "libmlvc/schema/bundle.hpp"
 
 #include <libmlvc/expected.hpp>
 
@@ -13,9 +14,12 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <variant>
 #include <vector>
 
 namespace libmlvc {
+
+using ImageTensor = std::variant<Tensor<mlvc_f16_t, 3>, Tensor<uint8_t, 3>>;
 
 struct ReferenceData;
 
@@ -30,6 +34,7 @@ public:
         expected<void> Initialize();
         template <typename T, int N>
         expected<void> AllocateTensor(Tensor<T, N>& output, const bool hostAccessible = true);
+        expected<void> AllocateImageTensor(ImageTensor& output, ImageFormat imageFormat);
         template <typename T, int N>
         expected<void> SetView(const InferenceTensorPtr& inferenceTensor, Tensor<T, N>& output);
 
@@ -66,10 +71,10 @@ class MlvcEncoderModel : public MlvcBaseModel {
 public:
     struct Inputs : public MlvcBaseModel::Inputs {
         Tensor<mlvc_f16_t, 3> refFeature{ "ref_feature" };
-        Tensor<mlvc_f16_t, 3> x{ "x" };
+        ImageTensor x{ Tensor<mlvc_f16_t, 3>{ "x" } };
         Tensor<int32_t, 1> qIndexShifted{ "q_index_shifted" };
 
-        expected<void> Initialize();
+        expected<void> Initialize(ImageFormat imageFormat);
         expected<void> BindReference(const ReferenceData& data);
     };
 
@@ -100,10 +105,10 @@ public:
     };
 
     struct Outputs : public MlvcBaseModel::Outputs {
-        Tensor<mlvc_f16_t, 3> xHat{ "x_hat" };
+        ImageTensor xHat{ Tensor<mlvc_f16_t, 3>{ "x_hat" } };
         Tensor<mlvc_f16_t, 3> feature{ "feature" };
 
-        expected<void> Initialize();
+        expected<void> Initialize(ImageFormat imageFormat);
         expected<void> BindReference(const ReferenceData& data);
     };
 

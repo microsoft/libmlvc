@@ -91,7 +91,7 @@ TEST(UnitTestFrameProcessing, ImageLayoutsPreserveBoundBuffers)
                 Tensor<uint16_t, 3> expected{};
                 InputTransformer transformer{ imageLayout };
                 InputTransformer referenceTransformer{ TensorLayout::NCHW };
-                OutputTransformer<uint16_t> outputTransformer{ imageLayout };
+                OutputTransformer outputTransformer{ imageLayout };
                 for (int frameIndex = 0; frameIndex < 2; ++frameIndex) {
                     const auto bytes = MakeRandomNv12(width, height, random);
                     const Nv12FrameView frame{ width, height, bytes };
@@ -142,8 +142,8 @@ TEST(UnitTestFrameProcessing, ImageLayoutsReconstructSameNv12)
         }
     }
     const CropOffsets crop{ 2, 4, 2, 4 };
-    OutputTransformer<uint16_t> nchwTransformer{ TensorLayout::NCHW };
-    OutputTransformer<uint16_t> nhwcTransformer{ TensorLayout::NHWC };
+    OutputTransformer nchwTransformer{ TensorLayout::NCHW };
+    OutputTransformer nhwcTransformer{ TensorLayout::NHWC };
     for (const bool transposeFlag : { false, true }) {
         const int width = transposeFlag ? 18 : 34;
         const int height = transposeFlag ? 34 : 18;
@@ -169,6 +169,7 @@ TEST(UnitTestFrameProcessing, ValidateImageTensor)
         std::array<int, 3> shape;
         std::array<int, 3> strides;
         bool valid;
+        ImageFormat format = ImageFormat::YUV444_FP16;
     };
     const TestCase testCases[] = {
         { "nhwc packed", TensorLayout::NHWC, { height, width, 3 }, { width * 3, 3, 1 }, true },
@@ -188,13 +189,174 @@ TEST(UnitTestFrameProcessing, ValidateImageTensor)
         { "wrong height", TensorLayout::NHWC, { height + 2, width, 3 }, { width * 3, 3, 1 }, false },
         { "wrong width", TensorLayout::NCHW, { 3, height, width - 2 }, { height * width, width, 1 }, false },
         { "four channels", TensorLayout::NHWC, { height, width, 4 }, { width * 4, 4, 1 }, false },
+        { "nv12 nchw packed",
+          TensorLayout::NCHW,
+          { 1, height * 3 / 2, width },
+          { height * 3 / 2 * width, width, 1 },
+          true,
+          ImageFormat::NV12 },
+        { "nv12 nchw padded rows",
+          TensorLayout::NCHW,
+          { 1, height * 3 / 2, width },
+          { height * 3 / 2 * (width + 8), width + 8, 1 },
+          true,
+          ImageFormat::NV12 },
+        { "nv12 nchw tight plane",
+          TensorLayout::NCHW,
+          { 1, height * 3 / 2, width },
+          { (height * 3 / 2 - 1) * (width + 8) + width, width + 8, 1 },
+          true,
+          ImageFormat::NV12 },
+        { "nv12 nchw plane overlap",
+          TensorLayout::NCHW,
+          { 1, height * 3 / 2, width },
+          { (height * 3 / 2 - 1) * (width + 8) + width - 1, width + 8, 1 },
+          false,
+          ImageFormat::NV12 },
+        { "nv12 nhwc rejected", TensorLayout::NHWC, { height * 3 / 2, width, 1 }, { width, 1, 1 }, false, ImageFormat::NV12 },
+        { "nv12 wrong height", TensorLayout::NCHW, { 1, height, width }, { height * width, width, 1 }, false, ImageFormat::NV12 },
+        { "nv12 wrong channels",
+          TensorLayout::NCHW,
+          { 3, height * 3 / 2, width },
+          { height * 3 / 2 * width, width, 1 },
+          false,
+          ImageFormat::NV12 },
+        { "nv12 col stride",
+          TensorLayout::NCHW,
+          { 1, height * 3 / 2, width },
+          { height * 3 / 2 * width * 2, width * 2, 2 },
+          false,
+          ImageFormat::NV12 },
+        { "nv12 nchw row overlap",
+          TensorLayout::NCHW,
+          { 1, height * 3 / 2, width },
+          { height * 3 / 2 * width, width - 1, 1 },
+          false,
+          ImageFormat::NV12 },
     };
     for (const auto& testCase : testCases) {
         SCOPED_TRACE(testCase.name);
-        const auto result = ValidateImageTensor(testCase.layout, width, height, testCase.shape, testCase.strides);
+        const auto result =
+            ValidateImageTensor(testCase.format, testCase.layout, width, height, testCase.shape, testCase.strides);
         EXPECT_EQ(static_cast<bool>(result), testCase.valid);
         if (!result) {
             EXPECT_EQ(result.error(), make_error_code(Error::invalid_argument));
         }
     }
+}
+
+TEST(UnitTestFrameProcessing, Nv12LayoutRoundTripAndZeroCopy)
+{
+    struct TestCase {
+        int width;
+        int height;
+        int modelWidth;
+        int modelHeight;
+        bool transposed;
+        int padRight;
+        int padBottom;
+    };
+    const TestCase testCases[] = {
+        { 40, 20, 40, 24, false, 0, 4 }, { 34, 22, 40, 24, false, 6, 2 }, { 22, 34, 40, 24, true, 6, 2 },
+        { 20, 40, 40, 24, true, 0, 4 },  { 32, 16, 32, 16, false, 0, 0 },
+    };
+    constexpr uint8_t unwritten = 0xA5;
+    std::mt19937 random{ 123 };
+    for (const auto& testCase : testCases) {
+        const auto [width, height, modelWidth, modelHeight, transposed, padRight, padBottom] = testCase;
+        for (const int rowPadding : { 0, 5 }) {
+            SCOPED_TRACE(std::to_string(width) + "x" + std::to_string(height) + (rowPadding ? " padded" : ""));
+            const int nv12Height = modelHeight * 3 / 2;
+            const auto shape = std::array{ 1, nv12Height, modelWidth };
+            const int rowStride = modelWidth + rowPadding;
+            const auto strides = std::array{ nv12Height * rowStride, rowStride, 1 };
+            std::vector<uint8_t> storage(static_cast<std::size_t>(nv12Height) * rowStride, unwritten);
+            Tensor<uint8_t, 3> output{ shape, strides, std::span{ storage } };
+            InputTransformer inputTransformer{ TensorLayout::NCHW };
+            OutputTransformer outputTransformer{ TensorLayout::NCHW };
+
+            for (int frameIndex = 0; frameIndex < 2; ++frameIndex) {
+                const auto bytes = MakeRandomNv12(width, height, random);
+                const Nv12FrameView frame{ width, height, bytes };
+                const auto result = inputTransformer.Transform(frame, modelWidth, modelHeight, output);
+                ASSERT_EQ(output.Data().data(), storage.data());
+                EXPECT_EQ(result.transposeFlag, transposed);
+                EXPECT_EQ(result.cropOffsets.right, padRight);
+                EXPECT_EQ(result.cropOffsets.bottom, padBottom);
+
+                // Verify padding pixels are 128 and stride padding is untouched
+                const int activeHeight = transposed ? width : height;
+                const int activeWidth = transposed ? height : width;
+                for (int row = 0; row < nv12Height; ++row) {
+                    const bool bottomPadding =
+                        row < modelHeight ? row >= activeHeight : row >= modelHeight + activeHeight / 2;
+                    for (int col = 0; col < rowStride; ++col) {
+                        const auto value = storage[static_cast<std::size_t>(row) * rowStride + col];
+                        if (col >= modelWidth) {
+                            EXPECT_EQ(value, unwritten);
+                        } else if (bottomPadding || col >= activeWidth) {
+                            EXPECT_EQ(value, 128);
+                        }
+                    }
+                }
+
+                const auto reconstructed =
+                    outputTransformer.Transform(output, width, height, result.cropOffsets, result.transposeFlag);
+                ASSERT_TRUE(reconstructed);
+                ASSERT_NO_FATAL_FAILURE(AssertNv12Equal(frame, reconstructed.value()));
+
+                // Always tightly packed, and zero-copy over the output tensor when nothing is cropped
+                const auto& view = reconstructed.value();
+                EXPECT_EQ(view.Stride(), view.Width());
+                EXPECT_EQ(view.YPlane().data() + view.YPlane().size(), view.UvPlane().data());
+                if (!transposed && padRight == 0 && padBottom == 0 && rowPadding == 0) {
+                    EXPECT_EQ(view.YPlane().data(), reinterpret_cast<const std::byte*>(storage.data()));
+                }
+            }
+        }
+    }
+
+    // Non-zero left/top crop offsets and rejection of invalid/odd crops
+    Tensor<uint8_t, 3> croppedOutput({ 1, 24 * 3 / 2, 40 });
+    for (int i = 0; i < croppedOutput.Size(); ++i) {
+        croppedOutput.Data()[i] = static_cast<uint8_t>(i & 0xFF);
+    }
+    OutputTransformer outputTransformer{ TensorLayout::NCHW };
+    const auto cropped = outputTransformer.Transform(croppedOutput, 34, 18, CropOffsets{ 2, 4, 2, 4 }, false);
+    ASSERT_TRUE(cropped);
+    EXPECT_EQ(cropped.value().Width(), 34);
+    EXPECT_EQ(cropped.value().Height(), 18);
+    EXPECT_EQ(cropped.value().Stride(), 34);
+    for (int row = 0; row < 18; ++row) {
+        for (int col = 0; col < 34; ++col) {
+            EXPECT_EQ(static_cast<uint8_t>(cropped.value().YPlane()[static_cast<std::size_t>(row) * 34 + col]),
+                      croppedOutput(0, row + 2, col + 2));
+        }
+    }
+    for (int row = 0; row < 9; ++row) {
+        for (int col = 0; col < 34; ++col) {
+            EXPECT_EQ(static_cast<uint8_t>(cropped.value().UvPlane()[static_cast<std::size_t>(row) * 34 + col]),
+                      croppedOutput(0, 24 + row + 1, col + 2));
+        }
+    }
+    const auto oddCrop = outputTransformer.Transform(croppedOutput, 35, 18, CropOffsets{ 1, 4, 2, 4 }, false);
+    ASSERT_FALSE(oddCrop);
+    EXPECT_EQ(oddCrop.error(), make_error_code(Error::invalid_argument));
+
+    // Reusing InputTransformer with a fresh destination buffer still initializes border padding
+    InputTransformer reusedTransformer{ TensorLayout::NCHW };
+    const auto frameBytes = MakeRandomNv12(34, 22, random);
+    const Nv12FrameView sampleFrame{ 34, 22, frameBytes };
+    Tensor<uint8_t, 3> firstDest({ 1, 24 * 3 / 2, 40 });
+    Tensor<uint8_t, 3> secondDest({ 1, 24 * 3 / 2, 40 });
+    secondDest.SetValue(uint8_t{ 0x55 });
+    reusedTransformer.Transform(sampleFrame, 40, 24, firstDest);
+    reusedTransformer.Transform(sampleFrame, 40, 24, secondDest);
+    EXPECT_EQ(secondDest(0, 23, 39), 128);
+
+    // FP16 OutputTransformer rejects mismatched display dimensions
+    Tensor<mlvc_f16_t, 3> fp16Out({ 3, 24, 40 });
+    const auto wrongFp16Size = outputTransformer.Transform(fp16Out, 38, 24, CropOffsets{ 0, 0, 0, 0 }, false);
+    ASSERT_FALSE(wrongFp16Size);
+    EXPECT_EQ(wrongFp16Size.error(), make_error_code(Error::invalid_argument));
 }

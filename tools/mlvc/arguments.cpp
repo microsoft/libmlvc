@@ -77,6 +77,12 @@ expected<int> CommonArguments::Parse(std::span<std::string_view> args)
         auto ret = ParseValue(args.subspan(1), sessionPreloadMode);
         if (!ret) return ret.error();
         return 1 + ret.value();
+    } else if (args[0] == "--session-unload-mode") {
+        auto ret = ParseValue(args.subspan(1), sessionUnloadMode);
+        if (!ret) {
+            return ret.error();
+        }
+        return 1 + ret.value();
     } else if (args[0] == "--power-preference") {
         auto ret = ParseValue(args.subspan(1), powerPreference);
         if (!ret) {
@@ -124,6 +130,9 @@ void CommonArguments::PrintHelpImpl()
     std::cerr << "  --session-preload-mode          When to preload inference sessions: at-init, on-first-use, "
                  "none (default: "
               << SessionPreloadModeToString(sessionPreloadMode) << ")\n";
+    std::cerr << "  --session-unload-mode           When to unload cached inference sessions: never, on-idle "
+                 "(ignored with at-init preload, default: "
+              << SessionUnloadModeToString(sessionUnloadMode) << ")\n";
     std::cerr << "  --power-preference              Speed/power trade-off: default, low-power, high-performance "
                  "(default: "
               << PowerPreferenceToString(powerPreference) << ")\n";
@@ -222,6 +231,22 @@ expected<int> CommonArguments::ParseValue(std::span<std::string_view> args, Sess
     if (!parsed) {
         std::cerr << "Unknown value for --session-preload-mode (" << args[0]
                   << "), expected 'at-init', 'on-first-use' or 'none'" << std::endl;
+        return make_error_code(Error::command_line_parse_error);
+    }
+    output = *parsed;
+    return 1;
+}
+
+expected<int> CommonArguments::ParseValue(std::span<std::string_view> args, SessionUnloadMode& output)
+{
+    if (args.empty()) {
+        std::cerr << "Missing value for --session-unload-mode" << std::endl;
+        return make_error_code(Error::command_line_parse_error);
+    }
+    auto parsed = StringToSessionUnloadMode(args[0]);
+    if (!parsed) {
+        std::cerr << "Unknown value for --session-unload-mode (" << args[0] << "), expected 'never' or 'on-idle'"
+                  << std::endl;
         return make_error_code(Error::command_line_parse_error);
     }
     output = *parsed;
@@ -554,6 +579,7 @@ void BenchmarkArguments::Save(const std::filesystem::path& filename) const
     root["cache_dir"] = cacheDir.string();
     root["enable_model_cache"] = enableModelCache;
     root["session_preload_mode"] = SessionPreloadModeToString(sessionPreloadMode);
+    root["session_unload_mode"] = SessionUnloadModeToString(sessionUnloadMode);
     root["power_preference"] = PowerPreferenceToString(powerPreference);
     boost::json::array clips;
     for (const auto& input : inputs) {

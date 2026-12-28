@@ -40,6 +40,8 @@ public:
         ReferenceData m_data;
     };
 
+    static constexpr std::size_t MAX_SLOTS = 1 + MAX_LTR_SLOTS + MAX_TEMPORAL_LAYERS + 1;
+
     ReferenceManager(const InferenceSessionPtr& session);
     expected<void> Initialize();
     expected<void> Reset();

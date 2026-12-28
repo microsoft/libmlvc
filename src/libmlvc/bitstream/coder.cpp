@@ -686,10 +686,17 @@ expected<std::optional<FrameData>> BitstreamDecoder::DecodeNextNalu()
         FrameType frameType;
         if (naluType == NaluType::IDR_N_LP) {
             frameType = FrameType::I_FRAME;
-        } else if (temporalId == 0 && (frameHeader.frameIdx - frameHeader.refFrameIdx) > 2) {
-            frameType = FrameType::LTR_RECOVERY;
         } else {
-            frameType = FrameType::P_FRAME;
+            if (frameHeader.refFrameIdx >= frameHeader.frameIdx) {
+                MLVC_LOG_ERROR("Non-IDR refFrameIdx (%d) must be less than frameIdx (%d)", frameHeader.refFrameIdx,
+                               frameHeader.frameIdx);
+                return make_error_code(Error::bit_stream_unexpected_error);
+            }
+            if (temporalId == 0 && (frameHeader.frameIdx - frameHeader.refFrameIdx) > 2) {
+                frameType = FrameType::LTR_RECOVERY;
+            } else {
+                frameType = FrameType::P_FRAME;
+            }
         }
 
         const int64_t qp = static_cast<int64_t>(frameHeader.qpDelta) + m_pps.initQpMinus26 + 26;

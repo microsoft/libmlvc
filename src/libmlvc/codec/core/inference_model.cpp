@@ -43,6 +43,15 @@ expected<void> MlvcBaseModel::BaseTensorVector::AllocateTensor(Tensor<T, N>& out
     return {};
 }
 
+expected<void> MlvcBaseModel::BaseTensorVector::AllocateImageTensor(ImageTensor& output, const ImageFormat imageFormat)
+{
+    const std::string name = std::visit([](const auto& tensor) { return tensor.Name(); }, output);
+    if (imageFormat == ImageFormat::NV12) {
+        return AllocateTensor(output.emplace<Tensor<uint8_t, 3>>(name));
+    }
+    return AllocateTensor(output.emplace<Tensor<mlvc_f16_t, 3>>(name));
+}
+
 template <typename T, int N>
 expected<void> MlvcBaseModel::BaseTensorVector::SetView(const InferenceTensorPtr& inferenceTensor, Tensor<T, N>& output)
 {
@@ -108,10 +117,12 @@ expected<void> MlvcBaseModel::Run(const Inputs& inputs, Outputs& outputs)
     return {};
 }
 
-expected<void> MlvcEncoderModel::Inputs::Initialize()
+expected<void> MlvcEncoderModel::Inputs::Initialize(const ImageFormat imageFormat)
 {
     if (auto ret = BaseTensorVector::Initialize(); !ret) return ret.error();
-    if (auto ret = AllocateTensor(x); !ret) return ret.error();
+    if (auto ret = AllocateImageTensor(x, imageFormat); !ret) {
+        return ret.error();
+    }
     if (auto ret = AllocateTensor(qIndexShifted); !ret) return ret.error();
     return {};
 }
@@ -155,10 +166,12 @@ expected<void> MlvcDecoderModel::Inputs::BindReference(const ReferenceData& data
     return {};
 }
 
-expected<void> MlvcDecoderModel::Outputs::Initialize()
+expected<void> MlvcDecoderModel::Outputs::Initialize(const ImageFormat imageFormat)
 {
     if (auto ret = BaseTensorVector::Initialize(); !ret) return ret.error();
-    if (auto ret = AllocateTensor(xHat); !ret) return ret.error();
+    if (auto ret = AllocateImageTensor(xHat, imageFormat); !ret) {
+        return ret.error();
+    }
     return {};
 }
 

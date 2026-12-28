@@ -43,6 +43,7 @@ public:
     LogLevel logLevel = LogLevel::Error;
     bool enableModelCache = true;
     SessionPreloadMode sessionPreloadMode = SessionPreloadMode::AT_INIT;
+    SessionUnloadMode sessionUnloadMode = SessionUnloadMode::NEVER;
     PowerPreference powerPreference = PowerPreference::DEFAULT;
     WinMlInitMode winmlInitMode = WinMlInitMode::AppSdk;
 
@@ -56,6 +57,7 @@ protected:
     static expected<int> ParseValue(std::span<std::string_view> args, LogLevel& output);
     static expected<int> ParseValue(std::span<std::string_view> args, LtrMode& output);
     static expected<int> ParseValue(std::span<std::string_view> args, SessionPreloadMode& output);
+    static expected<int> ParseValue(std::span<std::string_view> args, SessionUnloadMode& output);
     static expected<int> ParseValue(std::span<std::string_view> args, PowerPreference& output);
     static expected<int> ParseValue(std::span<std::string_view> args, WinMlInitMode& output);
     static expected<int> ParseValue(std::span<std::string_view> args, int& output);

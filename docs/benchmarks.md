@@ -16,11 +16,20 @@ One column per device; add a new column when running on additional hardware.
 | Ultra7-365 | Intel Core Ultra 7 365 (Panther Lake) | 8 | L1I 64 KiB ×8, L1D 48 KiB ×8, L2 3 MiB ×8, L3 12 MiB ×2 | win-x64_vs2022-crtdynamic-release |
 
 Ultra7-365 was measured on 2026-09-17 at revision `0462d9f4aff7`, using MSVC Release,
-logical CPU 2 (affinity mask `0x4`), and high process priority.
+logical CPU 2 (affinity mask `0x4`), and high process priority, except `*Nv12*`
+transformer entries, which were measured on 2026-12-09 (MSVC Release, logical CPU 2,
+high priority, 3 runs × 5 repetitions, `--benchmark_min_time=0.3s`).
 All Apple-M5 entries were rechecked on 2026-09-17 at revision `0e7a43cafe77`,
-using macOS 27.0 and ARM64 Clang Release. X1E78100 results remain historical.
+using macOS 27.0 and ARM64 Clang Release, except `*Nv12*` transformer entries,
+which were measured on 2026-12-08 (macOS 27.2, ARM64 Clang Release, 5
+repetitions, `--benchmark_min_time=0.3s`). X1E78100 results are historical,
+except `*Nv12*` transformer entries, which were measured on 2026-12-08 (MSVC
+Release, logical CPU 2, high priority, 5 repetitions, `--benchmark_min_time=0.3s`).
 Ultra9-288V was rechecked on 2026-09-17 at revision `fc169225e977`, using MSVC
-Release, logical CPU 2 (affinity mask `0x4`), and high process priority.
+Release, logical CPU 2 (affinity mask `0x4`), and high process priority, except
+`*Nv12*` transformer entries, which were measured on 2026-12-09 (MSVC Release,
+logical CPU 2, high priority, 3 runs × 5 repetitions,
+`--benchmark_min_time=0.3s`).
 
 ## Reproduce
 
@@ -100,12 +109,20 @@ The historical unqualified conversion names correspond to NCHW at 960×540.
 
 ### Input / output transformers
 
+The benchmarks use 960×540 landscape and 540×960 portrait frames with a padded
+model image size of 960×544 (`3×544×960` for `YUV444_FP16`, `1×816×960` for
+packed `NV12`).
+
 | Benchmark | X1E78100 (µs) | Ultra9-288V (µs) | Apple-M5 (µs) | Ultra7-365 (µs) |
 |---|--:|--:|--:|--:|
 | InputTransformerLandscape | 55.4 | 56.5 | 49.7 | 56.2 |
 | InputTransformerPortrait | 87.8 | 89.9 | 74.7 | 88.2 |
 | OutputTransformerLandscape | 88.8 | 78.2 | 65.5 | 67.6 |
 | OutputTransformerPortrait | 114.3 | 133.1 | 91.0 | 121.1 |
+| InputTransformerNv12Landscape | 15.2 | 10.3 | 9.7 | 11.2 |
+| InputTransformerNv12Portrait | 46.1 | 41.6 | 34.8 | 43.4 |
+| OutputTransformerNv12Landscape | 15.3 | 10.4 | 9.4 | 11.0 |
+| OutputTransformerNv12Portrait | 29.3 | 46.9 | 25.8 | 51.9 |
 
 ### Float16 / Int32 conversion
 

@@ -21,6 +21,7 @@ enum struct DecoderInterfaceType { FP16_SCALE_SENDING_NO_RESET_1P };
 enum struct ScaleDecoderType {
     UPSAMPLE,
 };
+enum struct ImageFormat { YUV444_FP16, NV12 };
 enum struct TensorLayout { NCHW, NHWC };
 
 const char* TargetDeviceToString(TargetDevice device);
@@ -69,6 +70,7 @@ struct ModelMetadata {
     std::optional<int> ltrStartIdx;
     std::optional<int> ltrPeriod;
     std::optional<std::vector<int>> qpMapping;
+    ImageFormat imageFormat{ ImageFormat::YUV444_FP16 };
     TensorLayout imageLayout{ TensorLayout::NCHW };
     TensorLayout featureLayout{ TensorLayout::NCHW };
 };

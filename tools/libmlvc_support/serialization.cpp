@@ -175,6 +175,17 @@ SessionPreloadMode SessionPreloadModeFromString(const std::string& s)
     return SessionPreloadMode::AT_INIT;
 }
 
+SessionUnloadMode SessionUnloadModeFromString(const std::string& s)
+{
+    if (const auto mode = StringToSessionUnloadMode(s)) {
+        return mode.value();
+    }
+    if (!s.empty()) {
+        std::cerr << "Warning: Unknown SessionUnloadMode '" << s << "', defaulting to NEVER\n";
+    }
+    return SessionUnloadMode::NEVER;
+}
+
 PowerPreference PowerPreferenceFromString(const std::string& s)
 {
     if (const auto preference = StringToPowerPreference(s)) {
@@ -300,6 +311,7 @@ void tag_invoke(boost::json::value_from_tag, boost::json::value& jv, const Manag
     jv = {
         { "enable_model_cache", c.enableModelCache },
         { "session_preload_mode", SessionPreloadModeToString(c.sessionPreloadMode) },
+        { "session_unload_mode", SessionUnloadModeToString(c.sessionUnloadMode) },
         { "power_preference", PowerPreferenceToString(c.powerPreference) },
         { "inference_backend", InferenceBackendToString(c.inferenceBackend) },
         { "model_type", ModelTypeToString(c.modelType) },
@@ -488,6 +500,7 @@ tag_invoke(const boost::json::try_value_to_tag<ManagerInfo>&, const boost::json:
     return ManagerInfo{
         .enableModelCache = GetBool(obj, "enable_model_cache"),
         .sessionPreloadMode = SessionPreloadModeFromString(GetString(obj, "session_preload_mode")),
+        .sessionUnloadMode = SessionUnloadModeFromString(GetString(obj, "session_unload_mode")),
         .powerPreference = PowerPreferenceFromString(GetString(obj, "power_preference")),
         .inferenceBackend = InferenceBackendFromString(GetString(obj, "inference_backend")),
         .modelType = ModelTypeFromString(GetString(obj, "model_type")),

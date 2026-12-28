@@ -277,6 +277,9 @@ expected<EncodedFrame> MlvcEncoderImpl::Encode(const Nv12FrameView& frame, const
     if (!encoderCoreResult) {
         MLVC_LOG_ERROR("[%s] Failed to encode frame (%s): %s", m_tag.c_str(), encodeCtx,
                        encoderCoreResult.error().message().c_str());
+        if (encoderCoreResult.error() == make_error_code(Error::model_inference_error)) {
+            m_encoderCore.reset();
+        }
         return encoderCoreResult.error();
     }
     const auto& frameInfo = encoderCoreResult->info;

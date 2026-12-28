@@ -179,7 +179,7 @@ The following fields are present only for non-IDR frames (`nalu_type` is TRAIL_R
 | Field | Syntax | Description |
 |-------|--------|-------------|
 | `frame_idx` | u(frame_idx_bits) | Current frame index |
-| `ref_frame_idx` | u(frame_idx_bits) | Reference frame index |
+| `ref_frame_idx` | u(frame_idx_bits) | Reference frame index (must be less than `frame_idx`) |
 | `feature_reset_flag` | f(1) | Reserved |
 
 For IDR frames (`nalu_type` is IDR_N_LP) these fields are absent; `frame_idx`, `ref_frame_idx`, and `feature_reset_flag` are all inferred to be 0.

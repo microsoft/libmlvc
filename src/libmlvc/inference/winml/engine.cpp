@@ -250,9 +250,40 @@ expected<void> WinMlInferenceEngine::Initialize(CancelToken cancelToken, const I
         }
     }
 
-    // Gets or creates OrtEnv. OrtEnv is a global ref-counted singleton
+    // Gets or creates OrtEnv. OrtEnv is a global ref-counted singleton.
     OrtEnv* env = nullptr;
-    if (auto ret = CheckOrtStatus(m_ortApi, m_ortApi->CreateEnv(ORT_LOGGING_LEVEL_WARNING, "libmlvc", &env)); !ret) {
+#if ORT_API_VERSION >= 24
+    // Restrict OpenVINO device discovery to the target device so unused plugins (notably GPU/OpenCL) are not loaded.
+    // Set even for non-OpenVINO engines so an earlier CPU/DirectML engine cannot leave the singleton unfiltered.
+    const char* openVinoDeviceFilter =
+        (m_params.onnxExecutionProvider == OnnxExecutionProvider::OPENVINO)
+            ? HardwareDeviceTypeToString(ComputeUnitToHardwareDeviceType(m_params.computeUnit))
+            : "NPU";
+
+    OrtKeyValuePairs* envConfig = nullptr;
+    m_ortApi->CreateKeyValuePairs(&envConfig);
+    if (envConfig) {
+        m_ortApi->AddKeyValuePair(envConfig, "ep.openvinoexecutionprovider.hardware_device_type", openVinoDeviceFilter);
+    } else {
+        MLVC_LOG_WARN("Failed to allocate OrtKeyValuePairs; OpenVINO device filter will not be set");
+    }
+
+    const OrtEnvCreationOptions envOptions{
+        .version = ORT_API_VERSION,
+        .logging_severity_level = ORT_LOGGING_LEVEL_WARNING,
+        .log_id = "libmlvc",
+        .config_entries = envConfig,
+    };
+
+    OrtStatus* envStatus = m_ortApi->CreateEnvWithOptions(&envOptions, &env);
+    if (envConfig) {
+        m_ortApi->ReleaseKeyValuePairs(envConfig);
+    }
+#else
+    OrtStatus* envStatus = m_ortApi->CreateEnv(ORT_LOGGING_LEVEL_WARNING, "libmlvc", &env);
+#endif
+
+    if (auto ret = CheckOrtStatus(m_ortApi, envStatus); !ret) {
         MLVC_LOG_ERROR("Failed to create ONNX Runtime environment: %s", ret.error().c_str());
         return make_error_code(Error::model_init_error);
     }

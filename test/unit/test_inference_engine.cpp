@@ -20,6 +20,16 @@
 
 #include <gtest/gtest.h>
 
+#if defined(MLVC_PLATFORM_WINCLASSIC)
+    #ifndef NOMINMAX
+        #define NOMINMAX
+    #endif
+    #ifndef WIN32_LEAN_AND_MEAN
+        #define WIN32_LEAN_AND_MEAN
+    #endif
+    #include <windows.h>
+#endif
+
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -216,6 +226,13 @@ protected:
 
     void TearDown() override
     {
+        if (m_restoreComputeUnit && !s_engine) {
+            auto engine = MakeEngine(*m_restoreComputeUnit, s_cache);
+            EXPECT_TRUE(engine) << engine.error().message();
+            if (engine) {
+                s_engine = std::move(engine.value());
+            }
+        }
         std::error_code ec;
         std::filesystem::remove_all(s_cacheDir, ec);
         EXPECT_FALSE(ec) << ec.message();
@@ -273,6 +290,7 @@ protected:
     static inline TestModel s_model;
 
     const TestModel& m_model = s_model;
+    std::optional<ComputeUnit> m_restoreComputeUnit;
 };
 
 TEST_F(UnitTestInferenceEngine, RejectsInvalidArguments)
@@ -582,3 +600,41 @@ TEST_F(UnitTestInferenceEngine, ModelCacheValidationFailuresAreClassified)
     EXPECT_EQ(withInputs.error(), make_error_code(Error::model_cache_error));
     EXPECT_EQ(CachedFiles(), compiledFiles);
 }
+
+#if defined(MLVC_PLATFORM_WINCLASSIC)
+TEST_F(UnitTestInferenceEngine, OpenVinoNpuDoesNotLoadGpuOrOpenCl)
+{
+    const auto& info = s_engine->GetInfo();
+    if (info.onnxExecutionProvider != OnnxExecutionProvider::OPENVINO || info.computeUnit != ComputeUnit::NPU) {
+        GTEST_SKIP() << "Requires Intel OpenVINO NPU inference engine";
+    }
+    if (!VersionAtLeast(info.onnxRuntimeVersion, "1.24.0")) {
+        GTEST_SKIP() << "Requires ONNX Runtime 1.24+ for OpenVINO device filtering";
+    }
+
+    const bool expectCpuPluginExcluded =
+        !info.windowsAppRuntimeEpVersion.empty() && VersionAtLeast(info.windowsAppRuntimeEpVersion, "2.0.0.0");
+
+    const auto expectNoUnusedPlugins = [expectCpuPluginExcluded]() {
+        EXPECT_EQ(GetModuleHandleW(L"openvino_intel_gpu_plugin.dll"), nullptr);
+        EXPECT_EQ(GetModuleHandleW(L"OpenCL.dll"), nullptr);
+        EXPECT_EQ(GetModuleHandleW(L"igdrcl64.dll"), nullptr);
+        if (expectCpuPluginExcluded) {
+            EXPECT_EQ(GetModuleHandleW(L"openvino_intel_cpu_plugin.dll"), nullptr);
+        }
+    };
+
+    expectNoUnusedPlugins();
+
+    // Verify a live CPU engine created first still leaves the shared OrtEnv singleton filtered for OpenVINO NPU.
+    m_restoreComputeUnit = ComputeUnit::NPU;
+    s_engine.reset();
+
+    auto cpuEngine = MakeEngine(ComputeUnit::CPU, nullptr);
+    ASSERT_TRUE(cpuEngine) << cpuEngine.error().message();
+    auto npuEngine = MakeEngine(ComputeUnit::NPU, s_cache);
+    ASSERT_TRUE(npuEngine) << npuEngine.error().message();
+    s_engine = std::move(npuEngine.value());
+    expectNoUnusedPlugins();
+}
+#endif

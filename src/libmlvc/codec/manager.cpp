@@ -185,9 +185,16 @@ MlvcManagerImpl::MlvcManagerImpl(const ManagerParams& params)
     , m_info{
         .enableModelCache = params.enableModelCache,
         .sessionPreloadMode = params.sessionPreloadMode,
+        .sessionUnloadMode = params.sessionUnloadMode,
         .powerPreference = params.powerPreference,
     }
 {
+    if (m_params.sessionPreloadMode == SessionPreloadMode::AT_INIT
+        && m_params.sessionUnloadMode == SessionUnloadMode::ON_IDLE) {
+        MLVC_LOG_WARN("SessionUnloadMode::ON_IDLE has no effect with SessionPreloadMode::AT_INIT; using NEVER");
+        m_params.sessionUnloadMode = SessionUnloadMode::NEVER;
+        m_info.sessionUnloadMode = SessionUnloadMode::NEVER;
+    }
     if (m_params.cacheDir.empty()) {
         auto appDataDir = GetAppDataDir();
         if (appDataDir) {
@@ -206,15 +213,22 @@ expected<void> MlvcManagerImpl::Initialize(const std::filesystem::path& bundlesD
         MLVC_LOG_WARN("MlvcManager already initialized");
         return {};
     }
+    if ((m_params.maxFrameWidth && *m_params.maxFrameWidth <= 0)
+        || (m_params.maxFrameHeight && *m_params.maxFrameHeight <= 0)) {
+        MLVC_LOG_ERROR("Invalid max frame size: width=%d, height=%d", m_params.maxFrameWidth.value_or(0),
+                       m_params.maxFrameHeight.value_or(0));
+        return make_error_code(Error::invalid_argument);
+    }
 
     const auto defaultVersions = { GetDefaultModelVersion() };
     const std::span<const MlvcVersion> selectedVersions = versions.empty() ? defaultVersions : versions;
 
     MLVC_LOG_INFO(
-        "Initializing MlvcManager from bundles dir: compute_unit=%s, enable_model_cache=%d, "
-        "session_preload_mode=%s, power_preference=%s, versions=[%s]",
-        ComputeUnitToString(m_params.computeUnit), m_params.enableModelCache,
-        SessionPreloadModeToString(m_params.sessionPreloadMode), PowerPreferenceToString(m_params.powerPreference),
+        "Initializing MlvcManager from bundles dir: compute_unit=%s, enable_model_cache=%d, max_frame_size=%dx%d, "
+        "session_preload_mode=%s, session_unload_mode=%s, power_preference=%s, versions=[%s]",
+        ComputeUnitToString(m_params.computeUnit), m_params.enableModelCache, m_params.maxFrameWidth.value_or(0),
+        m_params.maxFrameHeight.value_or(0), SessionPreloadModeToString(m_params.sessionPreloadMode),
+        SessionUnloadModeToString(m_params.sessionUnloadMode), PowerPreferenceToString(m_params.powerPreference),
         MlvcVersions2Str(selectedVersions).c_str());
 
     if (!IsPlatformSupported()) {
@@ -253,11 +267,18 @@ expected<void> MlvcManagerImpl::Initialize(std::span<const std::span<const std::
         MLVC_LOG_ERROR("No model bundle blobs provided");
         return make_error_code(Error::invalid_argument);
     }
+    if ((m_params.maxFrameWidth && *m_params.maxFrameWidth <= 0)
+        || (m_params.maxFrameHeight && *m_params.maxFrameHeight <= 0)) {
+        MLVC_LOG_ERROR("Invalid max frame size: width=%d, height=%d", m_params.maxFrameWidth.value_or(0),
+                       m_params.maxFrameHeight.value_or(0));
+        return make_error_code(Error::invalid_argument);
+    }
     MLVC_LOG_INFO(
-        "Initializing MlvcManager from blobs: compute_unit=%s, enable_model_cache=%d, session_preload_mode=%s, "
-        "power_preference=%s",
-        ComputeUnitToString(m_params.computeUnit), m_params.enableModelCache,
-        SessionPreloadModeToString(m_params.sessionPreloadMode), PowerPreferenceToString(m_params.powerPreference));
+        "Initializing MlvcManager from blobs: compute_unit=%s, enable_model_cache=%d, max_frame_size=%dx%d, "
+        "session_preload_mode=%s, session_unload_mode=%s, power_preference=%s",
+        ComputeUnitToString(m_params.computeUnit), m_params.enableModelCache, m_params.maxFrameWidth.value_or(0),
+        m_params.maxFrameHeight.value_or(0), SessionPreloadModeToString(m_params.sessionPreloadMode),
+        SessionUnloadModeToString(m_params.sessionUnloadMode), PowerPreferenceToString(m_params.powerPreference));
 
     if (!IsPlatformSupported()) {
         MLVC_LOG_ERROR("Platform is not supported for MLVC");
@@ -302,10 +323,16 @@ expected<std::unique_ptr<MlvcEncoderImpl>> MlvcManagerImpl::CreateEncoder(const 
     if (auto ret = CheckInitialized(config.mlvcVersion); !ret) return ret.error();
 
     const auto encoderTag = "Enc#" + std::to_string(m_encoderCounter++);
-    auto encoder = std::unique_ptr<MlvcEncoderImpl>(new MlvcEncoderImpl(encoderTag, shared_from_this()));
+    auto encoder =
+        std::unique_ptr<MlvcEncoderImpl>(new MlvcEncoderImpl(encoderTag, AcquireCodecHandle(CodecType::ENCODER)));
     if (auto ret = encoder->Initialize(config); !ret) {
         MLVC_LOG_ERROR("Failed to initialize encoder: %s", ret.error().message().c_str());
         return ret.error();
+    }
+    {
+        std::lock_guard lock(m_activeCodecsMutex);
+        MLVC_LOG_INFO("[%s] Created encoder (active: encoders=%d, decoders=%d)", encoderTag.c_str(),
+                      m_activeEncoderCount, m_activeDecoderCount);
     }
     if (m_params.sessionPreloadMode == SessionPreloadMode::ON_FIRST_USE) {
         m_bundles.at(config.mlvcVersion)->PreloadSessionsInBackground();
@@ -321,10 +348,16 @@ expected<std::unique_ptr<MlvcDecoderImpl>> MlvcManagerImpl::CreateDecoder() cons
     }
 
     const auto decoderTag = "Dec#" + std::to_string(m_decoderCounter++);
-    auto decoder = std::unique_ptr<MlvcDecoderImpl>(new MlvcDecoderImpl(decoderTag, shared_from_this()));
+    auto decoder =
+        std::unique_ptr<MlvcDecoderImpl>(new MlvcDecoderImpl(decoderTag, AcquireCodecHandle(CodecType::DECODER)));
     if (auto ret = decoder->Initialize(); !ret) {
         MLVC_LOG_ERROR("Failed to initialize decoder: %s", ret.error().message().c_str());
         return ret.error();
+    }
+    {
+        std::lock_guard lock(m_activeCodecsMutex);
+        MLVC_LOG_INFO("[%s] Created decoder (active: encoders=%d, decoders=%d)", decoderTag.c_str(),
+                      m_activeEncoderCount, m_activeDecoderCount);
     }
     return decoder;
 }
@@ -382,6 +415,31 @@ expected<InferenceSessionPtr> MlvcManagerImpl::GetInferenceSession(const MlvcVer
 {
     if (auto ret = CheckInitialized(mlvcVersion); !ret) return ret.error();
     return m_bundles.at(mlvcVersion)->GetInferenceSession(modelId, partId);
+}
+
+// Relies on codec m_manager being declared before m_encoderCore/m_decoderCore so this deleter runs after cores drop
+// their sessions.
+std::shared_ptr<const MlvcManagerImpl> MlvcManagerImpl::AcquireCodecHandle(const CodecType type) const
+{
+    {
+        std::lock_guard lock(m_activeCodecsMutex);
+        ++(type == CodecType::ENCODER ? m_activeEncoderCount : m_activeDecoderCount);
+    }
+    return { this, [self = shared_from_this(), type](const MlvcManagerImpl*) {
+                std::lock_guard lock(self->m_activeCodecsMutex);
+                auto& count = type == CodecType::ENCODER ? self->m_activeEncoderCount : self->m_activeDecoderCount;
+                MLVC_ASSERT(count > 0);
+                --count;
+                MLVC_LOG_INFO("Destroyed %s (active: encoders=%d, decoders=%d)",
+                              type == CodecType::ENCODER ? "encoder" : "decoder", self->m_activeEncoderCount,
+                              self->m_activeDecoderCount);
+                if (self->m_activeEncoderCount == 0 && self->m_activeDecoderCount == 0
+                    && self->m_params.sessionUnloadMode == SessionUnloadMode::ON_IDLE) {
+                    for (const auto& bundle : self->m_bundles | std::views::values) {
+                        bundle->UnloadSessions();
+                    }
+                }
+            } };
 }
 
 expected<void> MlvcManagerImpl::InitInferenceEngine(CancelToken cancelToken,
@@ -526,9 +584,9 @@ expected<void> MlvcManagerImpl::LoadBundles(std::span<const std::span<const std:
             return make_error_code(Error::operation_cancelled);
         }
 
-        auto bundle =
-            ModelBundle::Create(*m_inferenceEngine, m_sessionCreationPool.get(), bundleBlob, m_params.enableModelCache,
-                                m_params.sessionPreloadMode, cancelToken, progressCallback);
+        auto bundle = ModelBundle::Create(*m_inferenceEngine, m_sessionCreationPool.get(), bundleBlob,
+                                          m_params.enableModelCache, m_params.maxFrameWidth, m_params.maxFrameHeight,
+                                          m_params.sessionPreloadMode, cancelToken, progressCallback);
         if (!bundle) {
             MLVC_LOG_ERROR("Failed to initialize bundle: %s", bundle.error().message().c_str());
             return bundle.error();

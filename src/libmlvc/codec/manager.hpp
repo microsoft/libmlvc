@@ -14,6 +14,7 @@
 #include <filesystem>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <vector>
 
@@ -77,7 +78,13 @@ private:
     std::atomic<bool> m_initialized{ false };
     mutable std::atomic<int> m_encoderCounter{ 0 };
     mutable std::atomic<int> m_decoderCounter{ 0 };
+    mutable std::mutex m_activeCodecsMutex;
+    mutable int m_activeEncoderCount{ 0 };
+    mutable int m_activeDecoderCount{ 0 };
 
+    enum class CodecType { ENCODER, DECODER };
+
+    std::shared_ptr<const MlvcManagerImpl> AcquireCodecHandle(CodecType type) const;
     expected<void> InitInferenceEngine(CancelToken cancelToken, const InitializeProgressCallback& progressCallback);
     expected<void> LoadBundles(std::vector<std::vector<std::byte>>&& bundleBlobs, CancelToken cancelToken,
                                const InitializeProgressCallback& progressCallback);

@@ -96,6 +96,9 @@ MLMultiArrayDataType ToMLDataType(TensorDataType dtype)
         return MLMultiArrayDataTypeFloat16;
     case TensorDataType::INT32:
         return MLMultiArrayDataTypeInt32;
+    case TensorDataType::UINT8:
+        MLVC_LOG_ERROR("CoreML backend does not support UINT8 MLMultiArray");
+        break;
     }
     MLVC_ASSERT(false);
     return MLMultiArrayDataTypeFloat16;
@@ -116,6 +119,24 @@ expected<TensorDataType> FromMLDataType(MLMultiArrayDataType dtype)
 
 expected<std::pair<TensorDataType, std::vector<int>>> ExtractTensorInfo(MLFeatureDescription* desc)
 {
+    if (desc.type == MLFeatureTypeImage) {
+        MLImageConstraint* constraint = desc.imageConstraint;
+        if (!constraint) {
+            MLVC_LOG_ERROR("No imageConstraint for feature");
+            return make_error_code(Error::model_init_error);
+        }
+        if (constraint.pixelFormatType != kCVPixelFormatType_OneComponent8) {
+            MLVC_LOG_ERROR("Unsupported image pixel format: %u", static_cast<unsigned>(constraint.pixelFormatType));
+            return make_error_code(Error::model_init_error);
+        }
+        std::vector<int> shape = {
+            1,
+            1,
+            static_cast<int>(constraint.pixelsHigh),
+            static_cast<int>(constraint.pixelsWide),
+        };
+        return std::make_pair(TensorDataType::UINT8, std::move(shape));
+    }
     if (desc.type != MLFeatureTypeMultiArray) {
         MLVC_LOG_ERROR("Unsupported feature type: %ld", static_cast<long>(desc.type));
         return make_error_code(Error::model_init_error);
@@ -133,6 +154,24 @@ expected<std::pair<TensorDataType, std::vector<int>>> ExtractTensorInfo(MLFeatur
     for (NSNumber* dim in constraint.shape)
         shape.push_back(static_cast<int>(dim.integerValue));
     return std::make_pair(dtype.value(), shape);
+}
+
+expected<CVPixelBufferRef> CreateUINT8PixelBuffer(std::span<const int> shape)
+{
+    if (shape.size() != 4 || shape[0] != 1 || shape[1] != 1 || shape[2] <= 0 || shape[3] <= 0) {
+        MLVC_LOG_ERROR("Invalid shape for UINT8 image tensor (expected [1, 1, H, W])");
+        return make_error_code(Error::model_init_error);
+    }
+    NSDictionary* attrs = @{(__bridge id)kCVPixelBufferIOSurfacePropertiesKey : @{}};
+    CVPixelBufferRef pixelBuffer = nullptr;
+    CVReturn result =
+        CVPixelBufferCreate(kCFAllocatorDefault, static_cast<size_t>(shape[3]), static_cast<size_t>(shape[2]),
+                            kCVPixelFormatType_OneComponent8, (__bridge CFDictionaryRef)attrs, &pixelBuffer);
+    if (result != kCVReturnSuccess || !pixelBuffer) {
+        MLVC_LOG_ERROR("Failed to create UINT8 CVPixelBuffer: %d", result);
+        return make_error_code(Error::model_init_error);
+    }
+    return pixelBuffer;
 }
 
 expected<MLMultiArray*> CreateFP16MLMultiArray(NSArray<NSNumber*>* nsShape, std::span<const int> shape)
@@ -391,9 +430,17 @@ public:
         return tensor;
     }
 
+    CoreMlInferenceTensor(const CoreMlInferenceTensor&) = delete;
+    CoreMlInferenceTensor& operator=(const CoreMlInferenceTensor&) = delete;
+
     ~CoreMlInferenceTensor() override
     {
         @autoreleasepool {
+            if (m_pixelBuffer) {
+                UnlockPixelBuffer();
+                CVPixelBufferRelease(m_pixelBuffer);
+                m_pixelBuffer = nullptr;
+            }
             [m_mlMultiArray release];
             m_mlMultiArray = nil;
         }
@@ -404,10 +451,48 @@ public:
     expected<std::span<const int>> Strides() const override { return std::span<const int>(m_strides); }
     expected<std::span<std::byte>> Data() override
     {
+        if (m_pixelBuffer) {
+            if (!m_isPixelBufferLocked || !m_baseAddress) {
+                MLVC_LOG_ERROR("UINT8 CVPixelBuffer is not locked for CPU access");
+                return make_error_code(Error::model_inference_error);
+            }
+            return std::span<std::byte>(reinterpret_cast<std::byte*>(m_baseAddress), m_dataSize);
+        }
         return std::span<std::byte>(reinterpret_cast<std::byte*>(m_mlMultiArray.dataPointer), m_dataSize);
     }
     std::string_view GetName() const { return m_name; }
     MLMultiArray* GetMLMultiArray() const { return m_mlMultiArray; }
+    CVPixelBufferRef GetPixelBuffer() const { return m_pixelBuffer; }
+
+    expected<void> LockPixelBuffer()
+    {
+        if (!m_pixelBuffer || m_isPixelBufferLocked) {
+            return {};
+        }
+        const CVReturn status = CVPixelBufferLockBaseAddress(m_pixelBuffer, 0);
+        if (status != kCVReturnSuccess) {
+            MLVC_LOG_ERROR("Failed to lock UINT8 CVPixelBuffer base address: %d", static_cast<int>(status));
+            return make_error_code(Error::model_inference_error);
+        }
+        m_isPixelBufferLocked = true;
+        if (CVPixelBufferGetBaseAddress(m_pixelBuffer) != m_baseAddress) {
+            MLVC_LOG_ERROR("UINT8 CVPixelBuffer base address changed after relock");
+            return make_error_code(Error::model_inference_error);
+        }
+        return {};
+    }
+
+    void UnlockPixelBuffer()
+    {
+        if (m_pixelBuffer && m_isPixelBufferLocked) {
+            const CVReturn status = CVPixelBufferUnlockBaseAddress(m_pixelBuffer, 0);
+            if (status != kCVReturnSuccess) {
+                MLVC_LOG_ERROR("Failed to unlock UINT8 CVPixelBuffer base address: %d", static_cast<int>(status));
+                return;
+            }
+            m_isPixelBufferLocked = false;
+        }
+    }
 
 private:
     explicit CoreMlInferenceTensor(std::string_view name) : m_name(name) {}
@@ -415,6 +500,41 @@ private:
     expected<void> Initialize(TensorDataType dataType, std::span<const int> shape)
     {
         @autoreleasepool {
+            if (dataType == TensorDataType::UINT8) {
+                auto result = CreateUINT8PixelBuffer(shape);
+                if (!result) {
+                    return result.error();
+                }
+                m_pixelBuffer = result.value();
+                if (CVPixelBufferLockBaseAddress(m_pixelBuffer, 0) != kCVReturnSuccess) {
+                    MLVC_LOG_ERROR("Failed to lock UINT8 CVPixelBuffer base address");
+                    CVPixelBufferRelease(m_pixelBuffer);
+                    m_pixelBuffer = nullptr;
+                    return make_error_code(Error::model_init_error);
+                }
+                m_baseAddress = CVPixelBufferGetBaseAddress(m_pixelBuffer);
+                if (!m_baseAddress) {
+                    MLVC_LOG_ERROR("UINT8 CVPixelBuffer returned null base address");
+                    CVPixelBufferUnlockBaseAddress(m_pixelBuffer, 0);
+                    CVPixelBufferRelease(m_pixelBuffer);
+                    m_pixelBuffer = nullptr;
+                    return make_error_code(Error::model_init_error);
+                }
+                m_isPixelBufferLocked = true;
+                const size_t height = static_cast<size_t>(shape[2]);
+                const size_t bytesPerRow = CVPixelBufferGetBytesPerRow(m_pixelBuffer);
+                m_dataType = dataType;
+                m_shape.assign(shape.begin(), shape.end());
+                m_strides = {
+                    static_cast<int>(height * bytesPerRow),
+                    static_cast<int>(height * bytesPerRow),
+                    static_cast<int>(bytesPerRow),
+                    1,
+                };
+                m_dataSize = height * bytesPerRow;
+                return {};
+            }
+
             NSMutableArray<NSNumber*>* nsShape = [NSMutableArray arrayWithCapacity:shape.size()];
             for (int dim : shape)
                 [nsShape addObject:@(dim)];
@@ -451,6 +571,9 @@ private:
 
     std::string m_name;
     MLMultiArray* m_mlMultiArray = nil;
+    CVPixelBufferRef m_pixelBuffer = nullptr;
+    void* m_baseAddress = nullptr;
+    bool m_isPixelBufferLocked = false;
     TensorDataType m_dataType = TensorDataType::FP16;
     std::vector<int> m_shape, m_strides;
     size_t m_dataSize = 0;
@@ -517,15 +640,30 @@ public:
             return make_error_code(Error::invalid_argument);
         }
         @autoreleasepool {
+            std::vector<CoreMlInferenceTensor*> unlockedBuffers;
+            auto relockBuffers = ScopeExit{ [&unlockedBuffers]() noexcept {
+                for (CoreMlInferenceTensor* tensor : unlockedBuffers) {
+                    static_cast<void>(tensor->LockPixelBuffer());
+                }
+            } };
+
             NSMutableDictionary<NSString*, MLFeatureValue*>* inputDict = [NSMutableDictionary dictionary];
             for (size_t i = 0; i < inputs.size(); ++i) {
-                auto* tensor = static_cast<CoreMlInferenceTensor*>(inputs[i].get());
-                if (!tensor->GetMLMultiArray()) {
-                    MLVC_LOG_ERROR("[%s] Input tensor has no MLMultiArray", m_name.c_str());
+                if (!inputs[i]) {
+                    MLVC_LOG_ERROR("[%s] Input tensor '%s' is null", m_name.c_str(), m_inputNames[i].c_str());
                     return make_error_code(Error::invalid_argument);
                 }
-                inputDict[ToNSString(m_inputNames[i])] =
-                    [MLFeatureValue featureValueWithMultiArray:tensor->GetMLMultiArray()];
+                auto* tensor = static_cast<CoreMlInferenceTensor*>(inputs[i].get());
+                if (CVPixelBufferRef pb = tensor->GetPixelBuffer()) {
+                    tensor->UnlockPixelBuffer();
+                    unlockedBuffers.push_back(tensor);
+                    inputDict[ToNSString(m_inputNames[i])] = [MLFeatureValue featureValueWithPixelBuffer:pb];
+                } else if (MLMultiArray* arr = tensor->GetMLMultiArray()) {
+                    inputDict[ToNSString(m_inputNames[i])] = [MLFeatureValue featureValueWithMultiArray:arr];
+                } else {
+                    MLVC_LOG_ERROR("[%s] Input tensor has no MLMultiArray or CVPixelBuffer", m_name.c_str());
+                    return make_error_code(Error::invalid_argument);
+                }
             }
             NSError* error = nil;
             auto* inputProvider = [[[MLDictionaryFeatureProvider alloc] initWithDictionary:inputDict
@@ -537,14 +675,22 @@ public:
             }
             NSMutableDictionary<NSString*, id>* outputBackings = [NSMutableDictionary dictionary];
             for (size_t i = 0; i < outputs.size(); ++i) {
-                auto* tensor = static_cast<CoreMlInferenceTensor*>(outputs[i].get());
-                MLMultiArray* arr = tensor->GetMLMultiArray();
-                if (!arr || !arr.pixelBuffer) {
-                    MLVC_LOG_ERROR("[%s] Output tensor requires FP16 with pixelBuffer", m_name.c_str());
+                if (!outputs[i]) {
+                    MLVC_LOG_ERROR("[%s] Output tensor '%s' is null", m_name.c_str(), m_outputNames[i].c_str());
                     return make_error_code(Error::invalid_argument);
                 }
-                outputBackings[ToNSString(m_outputNames[i])] =
-                    [[[MLMultiArray alloc] initWithPixelBuffer:arr.pixelBuffer shape:arr.shape] autorelease];
+                auto* tensor = static_cast<CoreMlInferenceTensor*>(outputs[i].get());
+                if (CVPixelBufferRef pb = tensor->GetPixelBuffer()) {
+                    tensor->UnlockPixelBuffer();
+                    unlockedBuffers.push_back(tensor);
+                    outputBackings[ToNSString(m_outputNames[i])] = (__bridge id)pb;
+                } else if (MLMultiArray* arr = tensor->GetMLMultiArray(); arr && arr.pixelBuffer) {
+                    outputBackings[ToNSString(m_outputNames[i])] =
+                        [[[MLMultiArray alloc] initWithPixelBuffer:arr.pixelBuffer shape:arr.shape] autorelease];
+                } else {
+                    MLVC_LOG_ERROR("[%s] Output tensor requires pixelBuffer backing", m_name.c_str());
+                    return make_error_code(Error::invalid_argument);
+                }
             }
             m_predictionOptions.outputBackings = outputBackings;
             auto* result = [m_model predictionFromFeatures:inputProvider options:m_predictionOptions error:&error];
@@ -553,6 +699,29 @@ public:
                 MLVC_LOG_ERROR("[%s] Inference failed: %s", m_name.c_str(),
                                error.localizedDescription.UTF8String ?: "unknown");
                 return make_error_code(Error::model_inference_error);
+            }
+            for (size_t i = 0; i < outputs.size(); ++i) {
+                auto* tensor = static_cast<CoreMlInferenceTensor*>(outputs[i].get());
+                CVPixelBufferRef pb = tensor->GetPixelBuffer();
+                if (!pb) {
+                    continue;
+                }
+                CVPixelBufferRef outPb = [result featureValueForName:ToNSString(m_outputNames[i])].imageBufferValue;
+                if (outPb != pb) {
+                    MLVC_LOG_ERROR("[%s] CoreML ignored CVPixelBuffer output backing for '%s'", m_name.c_str(),
+                                   m_outputNames[i].c_str());
+                    return make_error_code(Error::model_inference_error);
+                }
+            }
+            relockBuffers.Release();
+            std::error_code relockError{};
+            for (CoreMlInferenceTensor* tensor : unlockedBuffers) {
+                if (auto ret = tensor->LockPixelBuffer(); !ret && !relockError) {
+                    relockError = ret.error();
+                }
+            }
+            if (relockError) {
+                return relockError;
             }
             return {};
         }

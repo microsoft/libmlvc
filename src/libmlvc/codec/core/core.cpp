@@ -33,10 +33,15 @@ expected<void> MlvcCodecCoreCommon::Initialize()
     return {};
 }
 
-expected<void> MlvcCodecCoreCommon::ValidateModelImageTensor(const Tensor<mlvc_f16_t, 3>& image) const
+expected<void> MlvcCodecCoreCommon::ValidateModelImageTensor(const ImageTensor& image) const
 {
-    return ValidateImageTensor(m_modelMetadata->imageLayout, m_modelMetadata->modelWidth, m_modelMetadata->modelHeight,
-                               image.Shape(), image.Strides());
+    return std::visit(
+        [this](const auto& tensor) {
+            return ValidateImageTensor(m_modelMetadata->imageFormat, m_modelMetadata->imageLayout,
+                                       m_modelMetadata->modelWidth, m_modelMetadata->modelHeight, tensor.Shape(),
+                                       tensor.Strides());
+        },
+        image);
 }
 
 expected<int> MlvcCodecCoreCommon::MapQpToQIndex(const int qp) const
@@ -117,7 +122,9 @@ expected<void> MlvcEncoderCore::Initialize()
     if (auto ret = MlvcCodecCoreCommon::Initialize(); !ret) return ret.error();
     if (auto ret = m_model.Initialize(); !ret) return ret.error();
     if (auto ret = m_ref.Initialize(); !ret) return ret.error();
-    if (auto ret = m_inputs.Initialize(); !ret) return ret.error();
+    if (auto ret = m_inputs.Initialize(m_modelMetadata->imageFormat); !ret) {
+        return ret.error();
+    }
     if (auto ret = m_outputs.Initialize(); !ret) return ret.error();
     if (auto ret = ValidateModelImageTensor(m_inputs.x); !ret) return ret.error();
     if (auto ret = m_gaussianEncoder.Initialize(); !ret) return ret.error();
@@ -207,7 +214,7 @@ expected<EncoderCoreResult> MlvcEncoderCore::Encode(const Nv12FrameView& frame, 
 
     // Reconfigure input and output
     {
-        const auto refIdx = frameIdx == refFrameIdx ? std::nullopt : std::make_optional(refFrameIdx);
+        const auto refIdx = frameInfo.frameType == FrameType::I_FRAME ? std::nullopt : std::make_optional(refFrameIdx);
         auto slot = m_ref.ResolveInputSlot(refIdx);
         if (!slot) return slot.error();
         if (auto ret = m_inputs.BindReference(slot.value()->GetData()); !ret) return ret.error();
@@ -223,15 +230,22 @@ expected<EncoderCoreResult> MlvcEncoderCore::Encode(const Nv12FrameView& frame, 
     InputTransformer::Result inputTransformRes{};
     {
         ScopedOpTimer opTimer{ m_stats.preprocess };
-        inputTransformRes =
-            m_inputTransformer.Transform(frame, m_modelMetadata->modelWidth, m_modelMetadata->modelHeight, m_inputs.x);
+        inputTransformRes = std::visit(
+            [&](auto& inputTensor) {
+                return m_inputTransformer.Transform(frame, m_modelMetadata->modelWidth, m_modelMetadata->modelHeight,
+                                                    inputTensor);
+            },
+            m_inputs.x);
     }
 
     // Inference
     {
         ScopedOpTimer opTimer{ m_stats.inference };
         m_inputs.qIndexShifted(0) = qIndexShifted.value();
-        if (auto ret = m_model.Run(m_inputs, m_outputs); !ret) return ret.error();
+        if (auto ret = m_model.Run(m_inputs, m_outputs); !ret) {
+            m_initialized = false;
+            return ret.error();
+        }
     }
 
     m_zRawInt32.Create(m_outputs.zRaw.Shape());
@@ -323,7 +337,9 @@ expected<void> MlvcDecoderCore::Initialize()
     if (auto ret = m_model.Initialize(); !ret) return ret.error();
     if (auto ret = m_ref.Initialize(); !ret) return ret.error();
     if (auto ret = m_inputs.Initialize(); !ret) return ret.error();
-    if (auto ret = m_outputs.Initialize(); !ret) return ret.error();
+    if (auto ret = m_outputs.Initialize(m_modelMetadata->imageFormat); !ret) {
+        return ret.error();
+    }
     if (auto ret = ValidateModelImageTensor(m_outputs.xHat); !ret) return ret.error();
     if (auto err = m_stream.Initialize(rans::RansVariant::RansByte); err) {
         MLVC_LOG_ERROR("Failed to initialize RANS decoder stream: %s", err.message().c_str());
@@ -401,7 +417,7 @@ expected<DecodedFrame> MlvcDecoderCore::Decode(const FrameData& frameData)
     // Configure input and output
     {
         const auto refIdx =
-            frameData.curFrameIdx == frameData.refFrameIdx ? std::nullopt : std::make_optional(frameData.refFrameIdx);
+            frameData.frameType == FrameType::I_FRAME ? std::nullopt : std::make_optional(frameData.refFrameIdx);
         auto slot = m_ref.ResolveInputSlot(refIdx);
         if (!slot) return slot.error();
         if (auto ret = m_inputs.BindReference(slot.value()->GetData()); !ret) return ret.error();
@@ -433,10 +449,15 @@ expected<DecodedFrame> MlvcDecoderCore::Decode(const FrameData& frameData)
     // Prepare output
     {
         ScopedOpTimer opTimer{ m_stats.postprocess };
-        auto reconFrame =
-            m_outputTransformer.Transform(m_outputs.xHat, frameData.DisplayWidth(), frameData.DisplayHeight(),
-                                          frameData.cropOffsets, frameData.transposeFlag);
-        if (!reconFrame) return reconFrame.error();
+        auto reconFrame = std::visit(
+            [&](const auto& outputTensor) {
+                return m_outputTransformer.Transform(outputTensor, frameData.DisplayWidth(), frameData.DisplayHeight(),
+                                                     frameData.cropOffsets, frameData.transposeFlag);
+            },
+            m_outputs.xHat);
+        if (!reconFrame) {
+            return reconFrame.error();
+        }
 
         return DecodedFrame{
             .info = std::move(frameInfo),
