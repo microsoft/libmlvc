@@ -9,6 +9,8 @@
 #include <libmlvc/error_codes.hpp>
 
 #include <algorithm>
+#include <chrono>
+#include <cstdint>
 #include <fstream>
 #include <functional>
 #include <limits>
@@ -240,12 +242,15 @@ expected<std::vector<std::vector<std::byte>>> ReadBundleBlobs(const std::filesys
 
 expected<std::unique_ptr<ModelBundle>> ModelBundle::Create(IInferenceEngine& engine, ThreadPool* sessionCreationPool,
                                                            std::span<const std::byte> bundleBlob, bool enableModelCache,
+                                                           std::optional<int> maxFrameWidth,
+                                                           std::optional<int> maxFrameHeight,
                                                            SessionPreloadMode sessionPreloadMode, CancelToken cancelToken,
                                                            const InitializeProgressCallback& progressCallback)
 {
     auto bundle =
         std::unique_ptr<ModelBundle>(new ModelBundle(engine, sessionCreationPool, enableModelCache, sessionPreloadMode));
-    if (auto ret = bundle->Initialize(bundleBlob, std::move(cancelToken), progressCallback); !ret) {
+    if (auto ret = bundle->Initialize(bundleBlob, maxFrameWidth, maxFrameHeight, std::move(cancelToken), progressCallback);
+        !ret) {
         return ret.error();
     }
     return bundle;
@@ -257,6 +262,9 @@ expected<void> ModelBundle::ValidateModelCache() const
         return {};
     }
     for (const auto& [modelId, modelManifest] : m_manifest.modelManifests) {
+        if (!m_enabledModelIds.contains(modelId)) {
+            continue;
+        }
         for (const auto& [modelPartId, bundlePart] : modelManifest.modelParts) {
             const auto source = GetModelSource(modelId, bundlePart, {});
             if (!source) {
@@ -276,7 +284,10 @@ Capabilities ModelBundle::GetCapabilities() const
 {
     int maxWidth = 0;
     int maxHeight = 0;
-    for (const auto& modelMetadata : m_manifest.modelMetadata | std::views::values) {
+    for (const auto& [modelId, modelMetadata] : m_manifest.modelMetadata) {
+        if (!m_enabledModelIds.contains(modelId)) {
+            continue;
+        }
         if (std::tie(maxWidth, maxHeight) < std::tie(modelMetadata->modelWidth, modelMetadata->modelHeight)) {
             maxWidth = modelMetadata->modelWidth;
             maxHeight = modelMetadata->modelHeight;
@@ -335,6 +346,9 @@ expected<std::string> ModelBundle::GetOptimalModelId(const int width, const int 
     std::string bestModelId;
     float bestComputeOverhead = std::numeric_limits<float>::max();
     for (const auto& [modelId, modelMetadata] : m_manifest.modelMetadata) {
+        if (!m_enabledModelIds.contains(modelId)) {
+            continue;
+        }
         const int modelWidth = modelMetadata->modelWidth;
         const int modelHeight = modelMetadata->modelHeight;
         if (modelId != std::to_string(modelWidth) + "x" + std::to_string(modelHeight)) {
@@ -369,8 +383,8 @@ expected<std::string> ModelBundle::GetOptimalModelId(const int width, const int 
 expected<ModelManifest> ModelBundle::GetModelManifest(const std::string& modelId) const
 {
     const auto it = m_manifest.modelManifests.find(modelId);
-    if (it == m_manifest.modelManifests.end()) {
-        MLVC_LOG_ERROR("Model %s manifest not found in the bundle manifest", modelId.c_str());
+    if (it == m_manifest.modelManifests.end() || !m_enabledModelIds.contains(modelId)) {
+        MLVC_LOG_ERROR("Model %s is not enabled in the bundle", modelId.c_str());
         return make_error_code(Error::invalid_argument);
     }
     return it->second;
@@ -379,8 +393,8 @@ expected<ModelManifest> ModelBundle::GetModelManifest(const std::string& modelId
 expected<std::shared_ptr<const ModelMetadata>> ModelBundle::GetModelMetadata(const std::string& modelId) const
 {
     const auto it = m_manifest.modelMetadata.find(modelId);
-    if (it == m_manifest.modelMetadata.end()) {
-        MLVC_LOG_ERROR("Model %s metadata not found in the bundle manifest", modelId.c_str());
+    if (it == m_manifest.modelMetadata.end() || !m_enabledModelIds.contains(modelId)) {
+        MLVC_LOG_ERROR("Model %s is not enabled in the bundle", modelId.c_str());
         return make_error_code(Error::invalid_argument);
     }
     return it->second;
@@ -399,8 +413,8 @@ expected<std::shared_ptr<const ScaleDecoderData>> ModelBundle::GetScaleDecoderDa
 expected<std::shared_ptr<const GaussianCoderPmf>> ModelBundle::GetGaussianPmf(const std::string& modelId) const
 {
     const auto modelIt = m_manifest.modelManifests.find(modelId);
-    if (modelIt == m_manifest.modelManifests.end()) {
-        MLVC_LOG_ERROR("Model %s not found in manifest", modelId.c_str());
+    if (modelIt == m_manifest.modelManifests.end() || !m_enabledModelIds.contains(modelId)) {
+        MLVC_LOG_ERROR("Model %s is not enabled in the bundle", modelId.c_str());
         return make_error_code(Error::invalid_argument);
     }
 
@@ -415,8 +429,8 @@ expected<std::shared_ptr<const GaussianCoderPmf>> ModelBundle::GetGaussianPmf(co
 expected<std::shared_ptr<const BitEstimatorPmf>> ModelBundle::GetBitEstimatorPmf(const std::string& modelId) const
 {
     const auto modelIt = m_manifest.modelManifests.find(modelId);
-    if (modelIt == m_manifest.modelManifests.end()) {
-        MLVC_LOG_ERROR("Model %s not found in manifest", modelId.c_str());
+    if (modelIt == m_manifest.modelManifests.end() || !m_enabledModelIds.contains(modelId)) {
+        MLVC_LOG_ERROR("Model %s is not enabled in the bundle", modelId.c_str());
         return make_error_code(Error::invalid_argument);
     }
 
@@ -435,8 +449,9 @@ expected<InferenceSessionPtr> ModelBundle::GetInferenceSession(const std::string
 
     // Reject sessions that aren't in the bundle, so they never get a slot
     const auto modelIt = m_manifest.modelManifests.find(modelId);
-    if (modelIt == m_manifest.modelManifests.end() || !modelIt->second.modelParts.contains(partId)) {
-        MLVC_LOG_ERROR("Model %s part %s not found in the bundle", modelId.c_str(), ModelPartIdToString(partId));
+    if (modelIt == m_manifest.modelManifests.end() || !m_enabledModelIds.contains(modelId)
+        || !modelIt->second.modelParts.contains(partId)) {
+        MLVC_LOG_ERROR("Model %s part %s is not enabled in the bundle", modelId.c_str(), ModelPartIdToString(partId));
         return make_error_code(Error::invalid_argument);
     }
 
@@ -473,6 +488,10 @@ expected<InferenceSessionPtr> ModelBundle::GetInferenceSession(const std::string
         MLVC_LOG_TRACE("Returning previously created inference session for model %s", modelId.c_str());
         return slot.session;
     }
+    // UnloadSessions() cancelled the preload task early or cleared the slot; do not recreate on demand
+    if (m_sessionPreloadMode == SessionPreloadMode::ON_FIRST_USE) {
+        return make_error_code(Error::operation_cancelled);
+    }
 
     // Create session on-demand if it wasn't already created
     auto session = CreateInferenceSession(modelId, partId, m_bundleFiles);
@@ -488,6 +507,39 @@ void ModelBundle::PreloadSessionsInBackground() const
     QueueSessionCreations(std::nullopt);
 }
 
+void ModelBundle::UnloadSessions() const
+{
+    // AT_INIT sessions are created once during initialization and never reloaded on demand
+    if (m_sessionPreloadMode == SessionPreloadMode::AT_INIT) {
+        return;
+    }
+
+    const auto startTime = std::chrono::steady_clock::now();
+    std::lock_guard sessionsLock(m_inferenceSessionsMutex);
+    m_preloadCancel.Cancel();
+    // Pool tasks never lock m_inferenceSessionsMutex; waiting directly avoids allocating inside a deleter.
+    for (auto& slot : m_inferenceSessions | std::views::values) {
+        if (slot.task) {
+            slot.task->Wait();
+            slot.task.reset();
+        }
+    }
+    size_t numUnloaded = 0;
+    for (auto& slot : m_inferenceSessions | std::views::values) {
+        std::lock_guard slotLock(slot.mutex);
+        if (slot.session) {
+            slot.session.reset();
+            ++numUnloaded;
+        }
+    }
+    if (numUnloaded > 0) {
+        const auto durationMs =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - startTime).count();
+        MLVC_LOG_INFO("Unloaded %zu cached inference sessions for bundle v%d.%d in %.2f ms", numUnloaded,
+                      m_manifest.mlvcVersion.major, m_manifest.mlvcVersion.minor, durationMs);
+    }
+}
+
 ModelBundle::ModelBundle(IInferenceEngine& engine, ThreadPool* sessionCreationPool, bool enableModelCache,
                          SessionPreloadMode sessionPreloadMode)
     : m_engine(engine)
@@ -497,12 +549,26 @@ ModelBundle::ModelBundle(IInferenceEngine& engine, ThreadPool* sessionCreationPo
 {
 }
 
-expected<void> ModelBundle::Initialize(std::span<const std::byte> bundleBlob, CancelToken cancelToken,
+expected<void> ModelBundle::Initialize(std::span<const std::byte> bundleBlob, std::optional<int> maxFrameWidth,
+                                       std::optional<int> maxFrameHeight, CancelToken cancelToken,
                                        const InitializeProgressCallback& progressCallback)
 {
     if (m_sessionPreloadMode == SessionPreloadMode::ON_FIRST_USE && !m_sessionCreationPool) {
         MLVC_LOG_ERROR("Creating sessions in the background requires a session creation pool");
         return make_error_code(Error::invalid_argument);
+    }
+    if ((maxFrameWidth && *maxFrameWidth <= 0) || (maxFrameHeight && *maxFrameHeight <= 0)) {
+        MLVC_LOG_ERROR("Invalid max frame size: width=%d, height=%d", maxFrameWidth.value_or(0),
+                       maxFrameHeight.value_or(0));
+        return make_error_code(Error::invalid_argument);
+    }
+
+    // Infer the missing dimension at 16:9, rounded to the nearest even pixel
+    if (maxFrameWidth && !maxFrameHeight) {
+        maxFrameHeight = static_cast<int>(std::max<int64_t>(2, ((int64_t{ *maxFrameWidth } * 9 + 16) / 32) * 2));
+    } else if (maxFrameHeight && !maxFrameWidth) {
+        maxFrameWidth = static_cast<int>(
+            std::min<int64_t>(((int64_t{ *maxFrameHeight } * 8 + 4) / 9) * 2, std::numeric_limits<int>::max()));
     }
 
     auto checkpoint = [&cancelToken, &progressCallback](const std::string& status) -> expected<void> {
@@ -550,6 +616,37 @@ expected<void> ModelBundle::Initialize(std::span<const std::byte> bundleBlob, Ca
                        InferenceBackendToString(m_engine.GetInfo().inferenceBackend),
                        OnnxExecutionProviderToString(m_engine.GetInfo().onnxExecutionProvider));
         return make_error_code(Error::invalid_argument);
+    }
+
+    // The smallest fitting model sets the area limit. If none fits, keep all models.
+    int64_t maxArea = std::numeric_limits<int64_t>::max();
+    if (maxFrameWidth && maxFrameHeight) {
+        const int minSide = std::min(*maxFrameWidth, *maxFrameHeight);
+        const int maxSide = std::max(*maxFrameWidth, *maxFrameHeight);
+        for (const auto& [modelId, meta] : m_manifest.modelMetadata) {
+            if (!m_manifest.modelManifests.contains(modelId)) {
+                continue;
+            }
+            const int modelMin = std::min(meta->modelWidth, meta->modelHeight);
+            const int modelMax = std::max(meta->modelWidth, meta->modelHeight);
+            if (minSide <= modelMin && maxSide <= modelMax) {
+                maxArea = std::min(maxArea, int64_t{ modelMin } * modelMax);
+            }
+        }
+    }
+
+    for (const auto& [modelId, meta] : m_manifest.modelMetadata) {
+        if (m_manifest.modelManifests.contains(modelId) && int64_t{ meta->modelWidth } * meta->modelHeight <= maxArea) {
+            m_enabledModelIds.insert(modelId);
+        }
+    }
+    if (m_enabledModelIds.empty()) {
+        MLVC_LOG_ERROR("Bundle %s contains no valid models", m_manifest.bundleName.c_str());
+        return make_error_code(Error::invalid_argument);
+    }
+    if (maxFrameWidth && maxFrameHeight) {
+        MLVC_LOG_INFO("Enabled %zu of %zu models for max_frame_size=%dx%d", m_enabledModelIds.size(),
+                      m_manifest.modelManifests.size(), *maxFrameWidth, *maxFrameHeight);
     }
 
     // Load scale decoder data
@@ -602,10 +699,11 @@ expected<void> ModelBundle::Initialize(std::span<const std::byte> bundleBlob, Ca
         }
     }
 
-    MLVC_LOG_INFO("Loaded bundle: %s, %s, %s, %s, ts: %s, registry: %zu, models: %zu",
+    MLVC_LOG_INFO("Loaded bundle: %s, %s, %s, %s, ts: %s, registry: %zu, models: %zu/%zu",
                   m_manifest.mlvcVersion.ToString().c_str(), m_manifest.bundleName.c_str(),
                   ModelTypeToString(m_manifest.modelType), TargetDeviceToString(m_manifest.targetDevice),
-                  m_manifest.timestamp.c_str(), m_manifest.modelRegistry.size(), m_manifest.modelManifests.size());
+                  m_manifest.timestamp.c_str(), m_manifest.modelRegistry.size(), m_enabledModelIds.size(),
+                  m_manifest.modelManifests.size());
 
     if (progressCallback) {
         progressCallback(StatusMessage{ "Bundle loaded successfully" });
@@ -616,6 +714,9 @@ expected<void> ModelBundle::Initialize(std::span<const std::byte> bundleBlob, Ca
 expected<void> ModelBundle::LoadScaleDecoderData(const BundleFiles& files)
 {
     for (const auto& [modelId, modelManifest] : m_manifest.modelManifests) {
+        if (!m_enabledModelIds.contains(modelId)) {
+            continue;
+        }
         auto data = std::make_shared<ScaleDecoderData>();
         m_scaleDecoderData[modelId] = std::move(data);
     }
@@ -625,6 +726,9 @@ expected<void> ModelBundle::LoadScaleDecoderData(const BundleFiles& files)
 expected<void> ModelBundle::LoadPmfs(const BundleFiles& files)
 {
     for (const auto& [modelId, modelManifest] : m_manifest.modelManifests) {
+        if (!m_enabledModelIds.contains(modelId)) {
+            continue;
+        }
         // Gaussian PMFs
         {
             const auto& pmfPath = modelManifest.gaussianPmfPath;
@@ -679,6 +783,9 @@ expected<bool> ModelBundle::PrepareModelCache(const BundleFiles& files, CancelTo
 {
     MLVC_LOG_INFO("Preparing model cache for bundle %s...", m_manifest.mlvcVersion.ToString().c_str());
     for (const auto& [modelId, modelManifest] : m_manifest.modelManifests) {
+        if (!m_enabledModelIds.contains(modelId)) {
+            continue;
+        }
         for (const auto& [modelPartId, bundlePart] : modelManifest.modelParts) {
             if (progressCallback) {
                 progressCallback(
@@ -710,6 +817,9 @@ expected<void> ModelBundle::PreloadSessions(const BundleFiles& files, CancelToke
 {
     MLVC_LOG_INFO("Preloading inference sessions for bundle %s...", m_manifest.mlvcVersion.ToString().c_str());
     for (const auto& [modelId, modelManifest] : m_manifest.modelManifests) {
+        if (!m_enabledModelIds.contains(modelId)) {
+            continue;
+        }
         for (const auto& modelPartId : modelManifest.modelParts | std::views::keys) {
             if (progressCallback) {
                 progressCallback(
@@ -749,12 +859,16 @@ void ModelBundle::QueueSessionCreations(const std::optional<std::pair<std::strin
     };
     std::vector<Session> sessions;
     for (const auto& [modelId, model] : m_manifest.modelManifests) {
+        if (!m_enabledModelIds.contains(modelId)) {
+            continue;
+        }
         const auto metadataIt = m_manifest.modelMetadata.find(modelId);
         const int area = metadataIt != m_manifest.modelMetadata.end()
                              ? metadataIt->second->modelWidth * metadataIt->second->modelHeight
                              : 0;
         for (const auto partId : model.modelParts | std::views::keys) {
-            if (!m_inferenceSessions.contains({ modelId, partId })) {
+            const auto it = m_inferenceSessions.find({ modelId, partId });
+            if (it == m_inferenceSessions.end() || !it->second.task) {
                 sessions.push_back({ .requested = requested == std::pair{ modelId, partId },
                                      .area = area,
                                      .modelId = modelId,
@@ -764,20 +878,33 @@ void ModelBundle::QueueSessionCreations(const std::optional<std::pair<std::strin
     }
     if (sessions.empty()) return;
 
+    if (m_preloadCancel.IsCancelled()) {
+        m_preloadCancel = CancelToken{};
+    }
+
     // The requested session first, then largest resolution first, where a call most likely starts; an encoder before
     // its decoder
     std::ranges::stable_sort(sessions, std::ranges::greater{},
                              [](const Session& session) { return std::pair{ session.requested, session.area }; });
     MLVC_LOG_INFO("Queuing %zu inference sessions of bundle %s for background creation", sessions.size(),
                   m_manifest.mlvcVersion.ToString().c_str());
+    const auto cancelToken = m_preloadCancel;
     for (const auto& session : sessions) {
         auto& slot = m_inferenceSessions[{ session.modelId, session.partId }];
         slot.task = m_sessionCreationPool->Submit(
             session.modelId + "/" + ModelPartIdToString(session.partId),
-            [this, &slot, modelId = session.modelId, partId = session.partId]() -> expected<void> {
+            [this, &slot, modelId = session.modelId, partId = session.partId, cancelToken]() -> expected<void> {
+                if (cancelToken.IsCancelled()) {
+                    return {};
+                }
                 auto created = CreateInferenceSession(modelId, partId, m_bundleFiles);
-                if (!created) return created.error();
+                if (!created) {
+                    return created.error();
+                }
                 std::lock_guard slotLock(slot.mutex);
+                if (cancelToken.IsCancelled()) {
+                    return {};
+                }
                 slot.session = std::move(created.value());
                 return {};
             },

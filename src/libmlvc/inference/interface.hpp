@@ -20,7 +20,7 @@
 namespace libmlvc {
 
 enum struct TensorIoType { INPUT, OUTPUT };
-enum struct TensorDataType { FP16, INT32 };
+enum struct TensorDataType { FP16, INT32, UINT8 };
 
 // Tensor wrapper for external tensors allocated by the inference engine.
 // Explicit downloading and uploading to/from device memory is not currently implemented;
@@ -107,6 +107,8 @@ inline size_t TensorDataTypeSize(const TensorDataType dtype)
         return 2;
     case TensorDataType::INT32:
         return 4;
+    case TensorDataType::UINT8:
+        return 1;
     }
     MLVC_ASSERT(false);
     return 0;
@@ -131,9 +133,15 @@ expected<Tensor<T, N>> IInferenceTensor::View()
         return make_error_code(Error::invalid_argument);
     }
 
-    for (int i = 0; i < static_cast<int>(shape.value().size() - N); i++) {
+    if (shape.value().size() < static_cast<size_t>(N) || strides.value().size() != shape.value().size()) {
+        MLVC_LOG_ERROR("Rank mismatch: shape rank %zu, strides rank %zu, expected at least %d", shape.value().size(),
+                       strides.value().size(), N);
+        return make_error_code(Error::invalid_argument);
+    }
+
+    for (size_t i = 0; i < shape.value().size() - static_cast<size_t>(N); i++) {
         if (shape.value()[i] != 1) {
-            MLVC_LOG_ERROR("Shape mismatch: unexpected dimension %d (size %d)", i, shape.value()[i]);
+            MLVC_LOG_ERROR("Shape mismatch: unexpected dimension %zu (size %d)", i, shape.value()[i]);
             return make_error_code(Error::invalid_argument);
         }
     }
@@ -143,8 +151,21 @@ expected<Tensor<T, N>> IInferenceTensor::View()
     for (int i = 0; i < N; i++) {
         tensorShape[N - i - 1] = shape.value()[shape.value().size() - 1 - i];
         tensorStrides[N - i - 1] = strides.value()[strides.value().size() - 1 - i];
+        if (tensorShape[N - i - 1] <= 0 || tensorStrides[N - i - 1] <= 0) {
+            MLVC_LOG_ERROR("Invalid tensor dimension/stride at axis %d: shape=%d, stride=%d", N - i - 1,
+                           tensorShape[N - i - 1], tensorStrides[N - i - 1]);
+            return make_error_code(Error::invalid_argument);
+        }
     }
-    const size_t tensorSize = static_cast<size_t>(tensorShape[0]) * tensorStrides[0];
+    const size_t maxElements = data.value().size() / sizeof(T);
+    const size_t leadingDim = static_cast<size_t>(tensorShape[0]);
+    const size_t leadingStride = static_cast<size_t>(tensorStrides[0]);
+    if (leadingDim > maxElements / leadingStride) {
+        MLVC_LOG_ERROR("Tensor view exceeds backing buffer: %zu * %zu > %zu elements", leadingDim, leadingStride,
+                       maxElements);
+        return make_error_code(Error::invalid_argument);
+    }
+    const size_t tensorSize = leadingDim * leadingStride;
     const std::span<T> tensorData{ reinterpret_cast<T*>(data.value().data()), tensorSize };
     return Tensor<T, N>{ tensorShape, tensorStrides, tensorData, name.value() };
 }

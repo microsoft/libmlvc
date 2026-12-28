@@ -214,14 +214,16 @@ public:
     template <typename T, int N>
     void Validate(const Tensor<T, N>& tensor) const
     {
+        Tensor<T, N> contiguous;
+        const auto data = GetContiguousData(tensor, contiguous);
         double sum = 0.0;
         if constexpr (std::is_same_v<T, uint16_t>) {
             // Float16
-            for (auto v : tensor.Data()) {
+            for (auto v : data) {
                 sum += static_cast<double>(Fp16To32(v));
             }
         } else {
-            for (auto v : tensor.Data()) {
+            for (auto v : data) {
                 sum += static_cast<double>(v);
             }
         }
@@ -230,7 +232,7 @@ public:
         ASSERT_EQ(tensor.Size(), m_size);
         if (!SkipBitExactness()) {
             ASSERT_DOUBLE_EQ(sum, m_sum);
-            ASSERT_EQ(HashSha256(tensor), m_sha256);
+            ASSERT_EQ(HashSha256({ reinterpret_cast<const std::byte*>(data.data()), data.size_bytes() }), m_sha256);
         } else {
             // Approximate check using atol + rtol * |reference| tolerance model
             // rtol: relative tolerance, atol: absolute tolerance per element
@@ -240,7 +242,10 @@ public:
             constexpr double atol = 0.05;  // absolute tolerance per element
             const double tolerance = static_cast<double>(m_size) * atol + rtol * std::abs(m_sum);
             const double diff = std::abs(sum - m_sum);
-            const char* typeName = (m_itemsize == 2) ? "float16" : (m_itemsize == 4) ? "float32" : "unknown";
+            const char* typeName = (m_itemsize == 1)   ? "uint8"
+                                   : (m_itemsize == 2) ? "float16"
+                                   : (m_itemsize == 4) ? "float32"
+                                                       : "unknown";
             ASSERT_LE(diff, tolerance) << "Sum mismatch: diff=" << diff << ", allowed=" << tolerance
                                        << ", actual=" << sum << ", expected=" << m_sum << ", size=" << m_size
                                        << ", type=" << typeName << ", tensor=" << tensor.Name();
@@ -350,6 +355,11 @@ public:
         std::span<uint8_t> tmp{ reinterpret_cast<uint8_t*>(const_cast<std::byte*>(bytes.data())), bytes.size() };
         Tensor<uint8_t, 1> tensor{ { static_cast<int>(bytes.size()) }, { 1 }, tmp, name };
         ASSERT_NO_FATAL_FAILURE(Test(tensor));
+    }
+
+    void Test(const ImageTensor& image) const
+    {
+        std::visit([this](const auto& tensor) { Test(tensor); }, image);
     }
 
     template <typename T, int N>

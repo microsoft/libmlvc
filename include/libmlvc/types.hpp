@@ -301,7 +301,7 @@ struct EncoderStats {
 struct DecodedFrame {
     FrameInfo info{};
     int qp{};               ///< Range: 0 to 51.
-    Nv12FrameView frame{};  ///< Invalidated by the next `Decode()` or decoder destruction.
+    Nv12FrameView frame{};  ///< Tightly packed; invalidated by the next `Decode()` or decoder destruction.
 };
 
 /// Cumulative decoder counters and timing statistics.
@@ -449,6 +449,36 @@ inline expected<SessionPreloadMode> StringToSessionPreloadMode(std::string_view 
     return make_error_code(Error::invalid_argument);
 }
 
+/// How the manager unloads cached inference sessions.
+enum struct SessionUnloadMode {
+    NEVER,  ///< Keeps created sessions cached for the manager's lifetime.
+    ON_IDLE,  ///< Releases cached sessions once no encoder or decoder is active; ignored with `SessionPreloadMode::AT_INIT`.
+};
+
+/// Returns the string name of a session unload mode.
+inline const char* SessionUnloadModeToString(SessionUnloadMode mode)
+{
+    switch (mode) {
+    case SessionUnloadMode::NEVER:
+        return "never";
+    case SessionUnloadMode::ON_IDLE:
+        return "on-idle";
+    }
+    return "unknown";
+}
+
+/// Parses `never` or `on-idle` as a session unload mode.
+inline expected<SessionUnloadMode> StringToSessionUnloadMode(std::string_view value)
+{
+    if (value == "never") {
+        return SessionUnloadMode::NEVER;
+    }
+    if (value == "on-idle") {
+        return SessionUnloadMode::ON_IDLE;
+    }
+    return make_error_code(Error::invalid_argument);
+}
+
 /// Inference speed/power preference; ignored where unsupported. Values are append-only.
 enum struct PowerPreference {
     DEFAULT = 0,           ///< Uses the backend's default policy.
@@ -567,8 +597,11 @@ struct ManagerParams {
                                                   ///< Must be dedicated to MLVC: the model cache may delete any
                                                   ///< folder in the `models*` folders inside it.
     bool enableModelCache{ true };                ///< Enables persistent caching of compiled inference models.
+    std::optional<int> maxFrameWidth{};   ///< Max frame width for model loading (infers 16:9 if only height is set).
+    std::optional<int> maxFrameHeight{};  ///< Max frame height for model loading (infers 16:9 if only width is set).
     SessionPreloadMode sessionPreloadMode{ SessionPreloadMode::AT_INIT };  ///< How inference sessions are preloaded.
-    PowerPreference powerPreference{ PowerPreference::DEFAULT };           ///< Speed/power trade-off.
+    SessionUnloadMode sessionUnloadMode{ SessionUnloadMode::NEVER };  ///< How cached inference sessions are unloaded.
+    PowerPreference powerPreference{ PowerPreference::DEFAULT };      ///< Speed/power trade-off.
     WinMlInitMode winmlInitMode{ WinMlInitMode::AppSdk };  ///< Windows ML deployment mode; ignored outside Windows.
 };
 
@@ -587,6 +620,7 @@ struct Capabilities {
 struct ManagerInfo {
     bool enableModelCache{};                  ///< Whether model caching is enabled.
     SessionPreloadMode sessionPreloadMode{};  ///< How inference sessions are preloaded.
+    SessionUnloadMode sessionUnloadMode{};    ///< How cached inference sessions are unloaded.
     PowerPreference powerPreference{};        ///< Requested speed/power trade-off.
 
     InferenceBackend inferenceBackend{ InferenceBackend::WINDOWSML };  ///< Initialized inference backend.

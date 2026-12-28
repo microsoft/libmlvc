@@ -83,7 +83,7 @@ protected:
     Tensor<int32_t, 3> m_yRaw1Int32{};
     Tensor<int32_t, 3> m_zRawInt32{};
 
-    expected<void> ValidateModelImageTensor(const Tensor<mlvc_f16_t, 3>& image) const;
+    expected<void> ValidateModelImageTensor(const ImageTensor& image) const;
     expected<int> MapQpToQIndex(const int qp) const;
     expected<int> GetQIndexShifted(const int qIndex, const int curFrameIdx) const;
 };
@@ -171,7 +171,7 @@ protected:
     rans::RansDecoderStream m_stream{};
     GaussianDecoder m_gaussianDecoder;
     BitEstimatorDecoder m_bitEstimatorZ;
-    OutputTransformer<mlvc_f16_t> m_outputTransformer;
+    OutputTransformer m_outputTransformer;
     Stats m_stats{};
 };
 

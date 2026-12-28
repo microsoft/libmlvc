@@ -20,20 +20,25 @@ static ONNXTensorElementDataType TensorDataTypeToOnnxType(TensorDataType dt)
         return ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16;
     case TensorDataType::INT32:
         return ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32;
+    case TensorDataType::UINT8:
+        return ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8;
     default:
         MLVC_LOG_ABORT("Unsupported TensorDataType: %d", static_cast<int>(dt));
     }
 }
 
-static TensorDataType OnnxTypeToTensorDataType(ONNXTensorElementDataType onnxType)
+static expected<TensorDataType> OnnxTypeToTensorDataType(ONNXTensorElementDataType onnxType)
 {
     switch (onnxType) {
     case ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16:
         return TensorDataType::FP16;
     case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32:
         return TensorDataType::INT32;
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8:
+        return TensorDataType::UINT8;
     default:
-        MLVC_LOG_ABORT("Unsupported ONNX tensor type: %d", static_cast<int>(onnxType));
+        MLVC_LOG_ERROR("Unsupported ONNX tensor type: %d", static_cast<int>(onnxType));
+        return make_error_code(Error::model_init_error);
     }
 }
 
@@ -94,7 +99,11 @@ static expected<void> ExtractTensorMetadata(const OrtApi* ortApi, OrtSession* se
             MLVC_LOG_ERROR("Failed to get tensor element type: %s", ret.error().c_str());
             return make_error_code(Error::model_init_error);
         }
-        types.push_back(OnnxTypeToTensorDataType(onnxType));
+        auto tensorDataType = OnnxTypeToTensorDataType(onnxType);
+        if (!tensorDataType) {
+            return tensorDataType.error();
+        }
+        types.push_back(tensorDataType.value());
 
         // Get shape
         size_t dimCount = 0;
@@ -290,9 +299,17 @@ expected<void> WinMlInferenceSession::Run(const std::vector<InferenceTensorPtr>&
 
     // Extract OrtValue handles directly from tensors (zero-copy)
     for (size_t i = 0; i < inputs.size(); ++i) {
+        if (!inputs[i]) {
+            MLVC_LOG_ERROR("[%s] Input tensor '%s' is null", m_name.c_str(), m_inputNames[i].c_str());
+            return make_error_code(Error::invalid_argument);
+        }
         m_inputValuesRaw[i] = static_cast<WinMlInferenceTensor*>(inputs[i].get())->GetOrtValue();
     }
     for (size_t i = 0; i < outputs.size(); ++i) {
+        if (!outputs[i]) {
+            MLVC_LOG_ERROR("[%s] Output tensor '%s' is null", m_name.c_str(), m_outputNames[i].c_str());
+            return make_error_code(Error::invalid_argument);
+        }
         m_outputValuesRaw[i] = static_cast<WinMlInferenceTensor*>(outputs[i].get())->GetOrtValue();
     }
 

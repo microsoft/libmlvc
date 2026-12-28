@@ -989,6 +989,60 @@ TEST_F(UnitTestBitstreamSpecV0, FrameTemporalIdRejected)
     EXPECT_FALSE(DecodeAccessUnit(sps, 0, 0, /*temporalIdPlus1=*/1)) << "temporalId 0";
 }
 
+TEST_F(UnitTestBitstreamSpecV0, InvalidNonIdrRefFrameIdxRejected)
+{
+    const auto invalid = make_error_code(Error::bit_stream_unexpected_error);
+    const SpsNalu sps{
+        .naluHeader = NaluHeader{ NaluType::SPS },
+        .mlvcVersionMajor = 0,
+        .mlvcVersionMinor = 1,
+        .spsId = 0,
+        .modelWidthDiv2 = 32,
+        .modelHeightDiv2 = 32,
+        .maxTemporalLayersMinus1 = 1,
+    };
+    const PpsNalu pps{ .ppsId = 0, .spsId = 0, .initQpMinus26 = 0 };
+
+    auto decodeSingle = [&](NaluType naluType, int frameIdx, int refFrameIdx, int temporalIdPlus1,
+                            bool includeSpsPps) -> std::error_code {
+        FrameNalu frame{
+            .naluHeader = NaluHeader{ naluType },
+            .frameHeader = { .ppsId = 0, .frameIdx = frameIdx, .refFrameIdx = refFrameIdx },
+            .payload = PAYLOAD,
+        };
+        frame.naluHeader.temporalIdPlus1 = temporalIdPlus1;
+        NaluBuilder builder;
+        if (includeSpsPps) {
+            builder.AppendSps(sps);
+            builder.AppendPps(pps);
+        }
+        builder.AppendFrame(sps, frame);
+
+        BitstreamDecoder decoder;
+        EXPECT_TRUE(decoder.Initialize());
+        auto r = decoder.Decode(builder.GetOutput());
+        if (r) {
+            return {};
+        }
+        return r.error();
+    };
+
+    // Self-reference and forward-reference non-IDR frames are rejected as recoverable.
+    const auto selfRefZero = decodeSingle(NaluType::TRAIL_R, 0, 0, 1, true);
+    EXPECT_EQ(selfRefZero, invalid) << "TRAIL_R 0/0";
+    EXPECT_TRUE(IsRecoverableDecoderError(selfRefZero));
+    EXPECT_EQ(decodeSingle(NaluType::TRAIL_R, 5, 5, 1, true), invalid) << "TRAIL_R 5/5";
+    EXPECT_EQ(decodeSingle(NaluType::TSA_R, 3, 3, 2, true), invalid) << "TSA_R 3/3";
+    EXPECT_EQ(decodeSingle(NaluType::TRAIL_R, 2, 3, 1, true), invalid) << "forward ref 2/3";
+
+    // Missing PPS precedence is preserved when SPS/PPS have not been received yet.
+    EXPECT_EQ(decodeSingle(NaluType::TRAIL_R, 0, 0, 1, false), make_error_code(Error::bit_stream_missing_pps_error));
+
+    // Valid IDR (0/0) and non-IDR (refFrameIdx < frameIdx) are accepted.
+    EXPECT_FALSE(decodeSingle(NaluType::IDR_N_LP, 0, 0, 1, true));
+    EXPECT_FALSE(decodeSingle(NaluType::TRAIL_R, 1, 0, 1, true));
+}
+
 TEST_F(UnitTestBitstreamSpecV0, RoundTrip)
 {
     // Returns n evenly-spaced even values in [2, 8190].

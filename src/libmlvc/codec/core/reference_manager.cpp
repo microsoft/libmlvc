@@ -96,11 +96,20 @@ expected<const ReferenceManager::Slot*> ReferenceManager::AcquireOutputSlot(cons
         return make_error_code(Error::invalid_argument);
     }
 
-    auto AcquireEmptySlot = [&]() -> expected<int> {
+    auto FindSlot = [&]() -> expected<int> {
+        for (int i = 1; i < static_cast<int>(m_slots.size()); i++) {
+            if (!m_slots[i]->IsEmpty() && m_slots[i]->GetFrameIdx() == frameIdx) {
+                return i;
+            }
+        }
         for (int i = 0; i < static_cast<int>(m_slots.size()); i++) {
             if (m_slots[i]->IsEmpty()) {
                 return i;
             }
+        }
+        if (m_slots.size() >= MAX_SLOTS) {
+            MLVC_LOG_ERROR("Reference slot limit reached (%zu)", MAX_SLOTS);
+            return make_error_code(Error::reference_error);
         }
         MLVC_LOG_TRACE("Allocating reference slot, new number of slots: %zu", m_slots.size() + 1);
         auto slot = Slot::Create(m_session);
@@ -112,7 +121,7 @@ expected<const ReferenceManager::Slot*> ReferenceManager::AcquireOutputSlot(cons
         return static_cast<int>(m_slots.size()) - 1;
     };
 
-    const auto slotIdx = AcquireEmptySlot();
+    const auto slotIdx = FindSlot();
     if (!slotIdx) return slotIdx.error();
 
     Slot& slot = *m_slots[slotIdx.value()];

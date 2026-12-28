@@ -23,6 +23,14 @@ int GetTemporalId(const int gopIdx, const int numTemporalLayers)
     return 0;
 }
 
+int SaturatingIncrement(const int value)
+{
+    if (value >= std::numeric_limits<int>::max()) {
+        return std::numeric_limits<int>::max();
+    }
+    return value + 1;
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -86,7 +94,7 @@ EncoderFrameInfo GopManager::ComputeFrameInfo(const EncoderConfig& config, const
                            : (m_frameInfoHistory.rbegin()->second.gopIdx + 1);
     const int temporalId = GetTemporalId(gopIdx, config.numTemporalLayers);
     const int refFrameIdx = recoveryFrameIdx.value().value_or(GetReferenceFrameIdx(frameIdx, temporalId));
-    const int predictionChainLength = GetPredictionChainLength(refFrameIdx) + 1;
+    const int predictionChainLength = SaturatingIncrement(GetPredictionChainLength(refFrameIdx));
 
     // Periodic I-frame
     if (config.iframePeriod > 0 && (gopIdx >= config.iframePeriod || frameIdx >= config.iframePeriod)) {
@@ -202,8 +210,9 @@ void GopTracker::Reset()
 
 FrameInfo GopTracker::ComputeFrameInfo(const FrameData& frameData) const
 {
-    const int predictionChainLength =
-        (frameData.frameType == FrameType::I_FRAME) ? 0 : GetPredictionChainLength(frameData.refFrameIdx) + 1;
+    const int predictionChainLength = (frameData.frameType == FrameType::I_FRAME)
+                                          ? 0
+                                          : SaturatingIncrement(GetPredictionChainLength(frameData.refFrameIdx));
 
     return FrameInfo{
         .frameType = frameData.frameType,
@@ -220,6 +229,10 @@ void GopTracker::Update(const FrameInfo& frameInfo)
         m_frameInfoHistory.clear();
     }
     m_frameInfoHistory[frameInfo.frameIdx] = frameInfo;
+    constexpr std::size_t MAX_HISTORY = 1u << FRAME_IDX_BITS;
+    if (m_frameInfoHistory.size() > MAX_HISTORY) {
+        m_frameInfoHistory.erase(m_frameInfoHistory.begin());
+    }
 }
 
 int GopTracker::GetPredictionChainLength(const int frameIdx) const

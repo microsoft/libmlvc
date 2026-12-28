@@ -41,16 +41,19 @@ public:
     expected<std::span<const std::string>> GetOutputNames() override { return m_outputNames; }
     expected<InferenceTensorPtr> CreateTensor(TensorIoType, std::string_view name, bool) override
     {
+        ++m_createTensorCount;
         return std::make_shared<FakeInferenceTensor>(name);
     }
     expected<void> Run(const std::vector<InferenceTensorPtr>&, const std::vector<InferenceTensorPtr>&) override
     {
         return {};
     }
+    int GetCreateTensorCount() const { return m_createTensorCount; }
 
 private:
     std::vector<std::string> m_inputNames = { "ref_feature" };
     std::vector<std::string> m_outputNames = { "ref_feature" };
+    int m_createTensorCount{ 0 };
 };
 
 int CountUsedSlots(const std::array<LtrSlotInfo, MAX_LTR_SLOTS>& slots)
@@ -66,7 +69,7 @@ int CountUsedSlots(const std::array<LtrSlotInfo, MAX_LTR_SLOTS>& slots)
 
 class UnitTestReferenceManager : public ::testing::Test {
 protected:
-    InferenceSessionPtr m_session;
+    std::shared_ptr<FakeInferenceSession> m_session;
 
     void SetUp() override { m_session = std::make_shared<FakeInferenceSession>(); }
 };
@@ -119,6 +122,57 @@ TEST_F(UnitTestReferenceManager, PruneUnreferencedSlots_KeepsLtrAndLastFrames)
     EXPECT_TRUE(refManager.ResolveInputSlot(3));
     // Frame 1 pruned
     EXPECT_FALSE(refManager.ResolveInputSlot(1));
+}
+
+TEST_F(UnitTestReferenceManager, AcquireOutputSlot_ReusesDuplicateAndCapsSlots)
+{
+    ReferenceManager refManager(m_session);
+    ASSERT_TRUE(refManager.Initialize());
+
+    // Re-acquiring an active frameIdx (current or LTR) reuses its slot without allocating extra tensors.
+    auto slot0 = refManager.AcquireOutputSlot(0, 0);
+    auto slot1 = refManager.AcquireOutputSlot(1, 0);
+    ASSERT_TRUE(slot0);
+    ASSERT_TRUE(slot1);
+    std::array<LtrSlotInfo, MAX_LTR_SLOTS> ltrSlots{};
+    ltrSlots[0] = LtrSlotInfo{ 0 };
+    refManager.PruneUnreferencedSlots(ltrSlots);
+    const int tensorsBeforeReplay = m_session->GetCreateTensorCount();
+
+    for (int i = 0; i < 20; ++i) {
+        auto reuse0 = refManager.AcquireOutputSlot(0, 0);
+        auto reuse1 = refManager.AcquireOutputSlot(1, 0);
+        ASSERT_TRUE(reuse0);
+        ASSERT_TRUE(reuse1);
+        EXPECT_EQ(reuse0.value(), slot0.value());
+        EXPECT_EQ(reuse1.value(), slot1.value());
+        refManager.PruneUnreferencedSlots(ltrSlots);
+    }
+    EXPECT_EQ(m_session->GetCreateTensorCount(), tensorsBeforeReplay);
+
+    // Valid worst-case stream (8 LTRs + 2 temporal layers) stays within MAX_SLOTS.
+    ASSERT_TRUE(refManager.Reset());
+    ltrSlots.fill(LtrSlotInfo{});
+    for (int frameIdx = 0; frameIdx < 100; ++frameIdx) {
+        const int temporalId = frameIdx % MAX_TEMPORAL_LAYERS;
+        ASSERT_TRUE(refManager.AcquireOutputSlot(frameIdx, temporalId)) << "frameIdx=" << frameIdx;
+        if (temporalId == 0 && frameIdx % 4 == 0) {
+            ltrSlots[(frameIdx / 4) % MAX_LTR_SLOTS] = LtrSlotInfo{ frameIdx };
+        }
+        refManager.PruneUnreferencedSlots(ltrSlots);
+    }
+    EXPECT_EQ(static_cast<std::size_t>(m_session->GetCreateTensorCount()), ReferenceManager::MAX_SLOTS);
+
+    // Without pruning, exceeding MAX_SLOTS fails with a recoverable reference_error instead of growing.
+    ASSERT_TRUE(refManager.Reset());
+    for (std::size_t i = 0; i < ReferenceManager::MAX_SLOTS - 1; ++i) {
+        ASSERT_TRUE(refManager.AcquireOutputSlot(static_cast<int>(i), 0));
+    }
+    auto overflow = refManager.AcquireOutputSlot(static_cast<int>(ReferenceManager::MAX_SLOTS), 0);
+    ASSERT_FALSE(overflow);
+    EXPECT_EQ(overflow.error(), make_error_code(Error::reference_error));
+    EXPECT_TRUE(IsRecoverableDecoderError(overflow.error()));
+    EXPECT_EQ(static_cast<std::size_t>(m_session->GetCreateTensorCount()), ReferenceManager::MAX_SLOTS);
 }
 
 // -----------------------------------------------------------------------------

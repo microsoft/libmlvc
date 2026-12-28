@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <filesystem>
@@ -28,6 +29,7 @@
 #include <mutex>
 #include <optional>
 #include <ranges>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -213,6 +215,7 @@ TEST(UnitTestBundle, DefaultLayoutsAreNchw)
         boost::json::object fields;
         TensorLayout image;
         TensorLayout feature;
+        ImageFormat format = ImageFormat::YUV444_FP16;
     };
     const LayoutCase cases[]{
         { {}, TensorLayout::NCHW, TensorLayout::NCHW },
@@ -221,12 +224,15 @@ TEST(UnitTestBundle, DefaultLayoutsAreNchw)
         { { { "feature_layout", "nhwc" } }, TensorLayout::NCHW, TensorLayout::NHWC },
         { { { "image_layout", "nhwc" }, { "feature_layout", nullptr } }, TensorLayout::NHWC, TensorLayout::NCHW },
         { { { "image_layout", nullptr }, { "feature_layout", "nhwc" } }, TensorLayout::NCHW, TensorLayout::NHWC },
+        { { { "image_format", nullptr } }, TensorLayout::NCHW, TensorLayout::NCHW },
+        { { { "image_format", "nv12" } }, TensorLayout::NCHW, TensorLayout::NCHW, ImageFormat::NV12 },
     };
     for (const auto& testCase : cases) {
         SCOPED_TRACE(boost::json::serialize(testCase.fields));
         const auto result = ParseManifest(MakeManifest(testCase.fields));
         ASSERT_TRUE(result) << result.error().message();
         const auto& metadata = *result.value().modelMetadata.at("320x192");
+        EXPECT_EQ(metadata.imageFormat, testCase.format);
         EXPECT_EQ(metadata.imageLayout, testCase.image);
         EXPECT_EQ(metadata.featureLayout, testCase.feature);
     }
@@ -234,18 +240,25 @@ TEST(UnitTestBundle, DefaultLayoutsAreNchw)
 
 TEST(UnitTestBundle, ParsesIndependentLayouts)
 {
-    for (const auto imageLayout : { TensorLayout::NCHW, TensorLayout::NHWC }) {
-        for (const auto featureLayout : { TensorLayout::NCHW, TensorLayout::NHWC }) {
-            const boost::json::object fields{
-                { "image_layout", imageLayout == TensorLayout::NCHW ? "nchw" : "nhwc" },
-                { "feature_layout", featureLayout == TensorLayout::NCHW ? "nchw" : "nhwc" },
-            };
-            SCOPED_TRACE(boost::json::serialize(fields));
-            const auto result = ParseManifest(MakeManifest(fields));
-            ASSERT_TRUE(result) << result.error().message();
-            const auto& metadata = *result.value().modelMetadata.at("320x192");
-            EXPECT_EQ(metadata.imageLayout, imageLayout);
-            EXPECT_EQ(metadata.featureLayout, featureLayout);
+    for (const auto imageFormat : { ImageFormat::YUV444_FP16, ImageFormat::NV12 }) {
+        for (const auto imageLayout : { TensorLayout::NCHW, TensorLayout::NHWC }) {
+            if (imageFormat == ImageFormat::NV12 && imageLayout != TensorLayout::NCHW) {
+                continue;
+            }
+            for (const auto featureLayout : { TensorLayout::NCHW, TensorLayout::NHWC }) {
+                const boost::json::object fields{
+                    { "image_format", imageFormat == ImageFormat::YUV444_FP16 ? "yuv444_fp16" : "nv12" },
+                    { "image_layout", imageLayout == TensorLayout::NCHW ? "nchw" : "nhwc" },
+                    { "feature_layout", featureLayout == TensorLayout::NCHW ? "nchw" : "nhwc" },
+                };
+                SCOPED_TRACE(boost::json::serialize(fields));
+                const auto result = ParseManifest(MakeManifest(fields));
+                ASSERT_TRUE(result) << result.error().message();
+                const auto& metadata = *result.value().modelMetadata.at("320x192");
+                EXPECT_EQ(metadata.imageFormat, imageFormat);
+                EXPECT_EQ(metadata.imageLayout, imageLayout);
+                EXPECT_EQ(metadata.featureLayout, featureLayout);
+            }
         }
     }
 }
@@ -255,7 +268,7 @@ TEST(UnitTestBundle, RejectsInvalidLayouts)
     const boost::json::array invalidValues{
         "nwhc", "", "NCHW", 42, 0.5, true, boost::json::array{}, boost::json::object{}
     };
-    for (const auto* field : { "image_layout", "feature_layout" }) {
+    for (const auto* field : { "image_format", "image_layout", "feature_layout" }) {
         for (const auto& value : invalidValues) {
             const boost::json::object fields{ { field, value } };
             SCOPED_TRACE(boost::json::serialize(fields));
@@ -263,6 +276,15 @@ TEST(UnitTestBundle, RejectsInvalidLayouts)
             ASSERT_FALSE(result);
             EXPECT_EQ(result.error(), make_error_code(Error::json_parse_error));
         }
+    }
+    for (const auto& fields :
+         { boost::json::object{ { "image_format", "nhwc" } }, boost::json::object{ { "image_layout", "nv12" } },
+           boost::json::object{ { "feature_layout", "nv12" } },
+           boost::json::object{ { "image_format", "nv12" }, { "image_layout", "nhwc" } } }) {
+        SCOPED_TRACE(boost::json::serialize(fields));
+        const auto result = ParseManifest(MakeManifest(fields));
+        ASSERT_FALSE(result);
+        EXPECT_EQ(result.error(), make_error_code(Error::json_parse_error));
     }
 }
 
@@ -424,6 +446,17 @@ namespace {
 
 class FakeInferenceSession : public IInferenceSession {
 public:
+    explicit FakeInferenceSession(std::shared_ptr<std::atomic<int>> liveCount) : m_liveCount(std::move(liveCount))
+    {
+        m_liveCount->fetch_add(1);
+    }
+
+    ~FakeInferenceSession() override { m_liveCount->fetch_sub(1); }
+    FakeInferenceSession(const FakeInferenceSession&) = delete;
+    FakeInferenceSession& operator=(const FakeInferenceSession&) = delete;
+    FakeInferenceSession(FakeInferenceSession&&) = delete;
+    FakeInferenceSession& operator=(FakeInferenceSession&&) = delete;
+
     expected<std::span<const std::string>> GetInputNames() override { return std::span<const std::string>{}; }
     expected<std::span<const std::string>> GetOutputNames() override { return std::span<const std::string>{}; }
     expected<InferenceTensorPtr> CreateTensor(const TensorIoType, std::string_view, const bool) override
@@ -434,6 +467,9 @@ public:
     {
         return {};
     }
+
+private:
+    std::shared_ptr<std::atomic<int>> m_liveCount;
 };
 
 // Holds the creation of sessions whose name starts with the blocked prefix until Release()
@@ -462,7 +498,7 @@ public:
         }
         m_creations.push_back({ .name = std::string(name), .threadId = std::this_thread::get_id() });
         m_cv.notify_all();
-        return std::make_shared<FakeInferenceSession>();
+        return std::make_shared<FakeInferenceSession>(m_liveSessions);
     }
 
     expected<void> ValidateModelCache(std::string_view) const override { return {}; }
@@ -479,6 +515,7 @@ public:
     {
         std::lock_guard lock(m_mutex);
         m_blockedPrefix = std::move(prefix);
+        m_released = false;
     }
 
     bool WaitUntilBlocked()
@@ -514,6 +551,8 @@ public:
         return m_failedCreations;
     }
 
+    int GetLiveSessions() const { return m_liveSessions->load(); }
+
     // Waits up to 10 s until at least `minCount` sessions are created, and returns the creations so far
     std::vector<Creation> GetCreations(const size_t minCount = 0)
     {
@@ -524,6 +563,7 @@ public:
 
 private:
     InferenceEngineInfo m_info;
+    std::shared_ptr<std::atomic<int>> m_liveSessions{ std::make_shared<std::atomic<int>>(0) };
     std::mutex m_mutex;
     std::condition_variable m_cv;
     std::string m_blockedPrefix;
@@ -541,7 +581,8 @@ expected<std::unique_ptr<ModelBundle>> CreateTestBundle(IInferenceEngine& engine
         ReadBundleBlobs(GetDefaultModelBundlesDir(), std::array{ GetTestConfig().mlvcVersion }, engine.GetInfo());
     if (!blobs) return blobs.error();
     if (blobs->size() != 1) return make_error_code(Error::invalid_argument);
-    return ModelBundle::Create(engine, sessionCreationPool, blobs->front(), false, mode, {}, nullptr);
+    return ModelBundle::Create(engine, sessionCreationPool, blobs->front(), false, std::nullopt, std::nullopt, mode, {},
+                               nullptr);
 }
 
 std::string DecoderSessionName(const std::string& modelId)
@@ -569,6 +610,8 @@ protected:
         ASSERT_TRUE(bundle) << bundle.error().message();
         m_bundle = std::move(bundle.value());
     }
+
+    void TearDown() override { m_engine.Release(); }
 
     BlockingInferenceEngine m_engine{ InferenceEngineInfo{ .inferenceBackend = InferenceBackend::WINDOWSML,
                                                            .onnxExecutionProvider = OnnxExecutionProvider::CPU } };
@@ -607,6 +650,21 @@ TEST(UnitTestModelBundle, SessionPreloadModeStrings)
     }
 
     const auto unknown = StringToSessionPreloadMode("unknown");
+    ASSERT_FALSE(unknown);
+    EXPECT_EQ(unknown.error(), make_error_code(Error::invalid_argument));
+}
+
+TEST(UnitTestModelBundle, SessionUnloadModeStrings)
+{
+    for (const auto& [mode, name] :
+         { std::pair{ SessionUnloadMode::NEVER, "never" }, std::pair{ SessionUnloadMode::ON_IDLE, "on-idle" } }) {
+        EXPECT_STREQ(SessionUnloadModeToString(mode), name);
+        const auto parsed = StringToSessionUnloadMode(name);
+        ASSERT_TRUE(parsed) << parsed.error().message();
+        EXPECT_EQ(parsed.value(), mode);
+    }
+
+    const auto unknown = StringToSessionUnloadMode("unknown");
     ASSERT_FALSE(unknown);
     EXPECT_EQ(unknown.error(), make_error_code(Error::invalid_argument));
 }
@@ -660,19 +718,30 @@ TEST(UnitTestModelBundle, CreatesSessionsAtInitOrOnDemand)
     BlockingInferenceEngine atInitEngine(info);
     const auto atInit = CreateTestBundle(atInitEngine, SessionPreloadMode::AT_INIT);
     ASSERT_TRUE(atInit) << atInit.error().message();
-    EXPECT_EQ(atInitEngine.GetCreations().size(), NumSessions(atInit.value()->GetManifest()));
+    const auto numAtInitSessions = NumSessions(atInit.value()->GetManifest());
+    EXPECT_EQ(atInitEngine.GetCreations().size(), numAtInitSessions);
+    atInit.value()->UnloadSessions();
+    EXPECT_EQ(atInitEngine.GetLiveSessions(), static_cast<int>(numAtInitSessions));
 
     BlockingInferenceEngine onDemandEngine(info);
     const auto onDemand = CreateTestBundle(onDemandEngine, SessionPreloadMode::NONE);
     ASSERT_TRUE(onDemand) << onDemand.error().message();
     EXPECT_TRUE(onDemandEngine.GetCreations().empty());
     const auto& modelId = onDemand.value()->GetManifest().modelManifests.begin()->first;
-    const auto session = onDemand.value()->GetInferenceSession(modelId, ModelPartId::DECODER);
-    ASSERT_TRUE(session) << session.error().message();
-    const auto creations = onDemandEngine.GetCreations();
-    ASSERT_EQ(creations.size(), 1u);
-    EXPECT_TRUE(creations.front().name.starts_with(DecoderSessionName(modelId)));
-    EXPECT_EQ(creations.front().threadId, std::this_thread::get_id());
+    {
+        const auto session = onDemand.value()->GetInferenceSession(modelId, ModelPartId::DECODER);
+        ASSERT_TRUE(session) << session.error().message();
+        const auto creations = onDemandEngine.GetCreations();
+        ASSERT_EQ(creations.size(), 1u);
+        EXPECT_TRUE(creations.front().name.starts_with(DecoderSessionName(modelId)));
+        EXPECT_EQ(creations.front().threadId, std::this_thread::get_id());
+    }
+    onDemand.value()->UnloadSessions();
+    EXPECT_EQ(onDemandEngine.GetLiveSessions(), 0);
+    const auto reloaded = onDemand.value()->GetInferenceSession(modelId, ModelPartId::DECODER);
+    ASSERT_TRUE(reloaded) << reloaded.error().message();
+    EXPECT_EQ(onDemandEngine.GetCreations().size(), 2u);
+    EXPECT_EQ(onDemandEngine.GetLiveSessions(), 1);
 }
 
 TEST(UnitTestModelBundle, RequiresSessionCreationPoolInBackground)
@@ -683,8 +752,8 @@ TEST(UnitTestModelBundle, RequiresSessionCreationPoolInBackground)
         ReadBundleBlobs(GetDefaultModelBundlesDir(), std::array{ GetTestConfig().mlvcVersion }, engine.GetInfo());
     ASSERT_TRUE(blobs) << blobs.error().message();
     ASSERT_EQ(blobs->size(), 1u);
-    const auto bundle =
-        ModelBundle::Create(engine, nullptr, blobs->front(), false, SessionPreloadMode::ON_FIRST_USE, {}, nullptr);
+    const auto bundle = ModelBundle::Create(engine, nullptr, blobs->front(), false, std::nullopt, std::nullopt,
+                                            SessionPreloadMode::ON_FIRST_USE, {}, nullptr);
     ASSERT_FALSE(bundle);
     EXPECT_EQ(bundle.error(), make_error_code(Error::invalid_argument));
 }
@@ -712,6 +781,69 @@ TEST(UnitTestModelBundle, QueuesRequestedSessionFirst)
     const auto creations = engine.GetCreations();
     ASSERT_EQ(creations.size(), NumSessions(bundle.value()->GetManifest()));
     EXPECT_TRUE(creations.front().name.starts_with(DecoderSessionName(modelId))) << creations.front().name;
+}
+
+TEST(UnitTestModelBundle, FiltersModelsByMaxFrameSize)
+{
+    const auto pool = ThreadPool::Create(0);
+    ASSERT_TRUE(pool);
+    const InferenceEngineInfo info{ .inferenceBackend = InferenceBackend::WINDOWSML,
+                                    .onnxExecutionProvider = OnnxExecutionProvider::CPU };
+    const auto blobs = ReadBundleBlobs(GetDefaultModelBundlesDir(), std::array{ GetTestConfig().mlvcVersion }, info);
+    ASSERT_TRUE(blobs && blobs->size() == 1u);
+    const auto makeBundle = [&](IInferenceEngine& eng, std::optional<int> w = std::nullopt,
+                                std::optional<int> h = std::nullopt, SessionPreloadMode mode = SessionPreloadMode::NONE) {
+        return ModelBundle::Create(eng, pool.value().get(), blobs->front(), false, w, h, mode, {}, nullptr);
+    };
+
+    BlockingInferenceEngine engine(info);
+    EXPECT_FALSE(makeBundle(engine, 0, std::nullopt));
+    EXPECT_FALSE(makeBundle(engine, std::nullopt, -1));
+
+    const auto full = makeBundle(engine);
+    ASSERT_TRUE(full);
+    const auto fullCaps = full.value()->GetCapabilities();
+    const auto largest = full.value()->GetOptimalModelId(fullCaps.maxWidth, fullCaps.maxHeight);
+    ASSERT_TRUE(largest);
+
+    for (const auto mode : { SessionPreloadMode::AT_INIT, SessionPreloadMode::ON_FIRST_USE }) {
+        BlockingInferenceEngine cappedEngine(info);
+        const auto capped = makeBundle(cappedEngine, 640, std::nullopt, mode);
+        ASSERT_TRUE(capped);
+        const auto& bundle = *capped.value();
+        EXPECT_EQ(bundle.GetManifest().modelManifests.size(), full.value()->GetManifest().modelManifests.size());
+        EXPECT_EQ(bundle.GetCapabilities().maxWidth, 640);
+        EXPECT_EQ(bundle.GetCapabilities().maxHeight, 368);
+        EXPECT_FALSE(bundle.GetOptimalModelId(fullCaps.maxWidth, fullCaps.maxHeight));
+        EXPECT_FALSE(bundle.GetModelManifest(*largest));
+        EXPECT_FALSE(bundle.GetModelMetadata(*largest));
+        EXPECT_FALSE(bundle.GetScaleDecoderData(*largest));
+        EXPECT_FALSE(bundle.GetGaussianPmf(*largest));
+        EXPECT_FALSE(bundle.GetBitEstimatorPmf(*largest));
+        EXPECT_FALSE(bundle.GetInferenceSession(*largest, ModelPartId::DECODER));
+        if (mode == SessionPreloadMode::ON_FIRST_USE) {
+            EXPECT_TRUE(cappedEngine.GetCreations().empty());
+            ASSERT_TRUE(bundle.GetInferenceSession("640x368", ModelPartId::DECODER));
+        }
+        std::set<std::string> createdModels;
+        for (const auto& creation : cappedEngine.GetCreations()) {
+            createdModels.insert(creation.name.substr(0, creation.name.find('/')));
+        }
+        EXPECT_EQ(createdModels, (std::set<std::string>{ "320x192", "432x240", "640x368" }));
+    }
+
+    struct SizeCase {
+        std::optional<int> w, h;
+        int maxW;
+    };
+    for (const auto& [w, h, expectedMaxW] : { SizeCase{ std::nullopt, 360, 640 },
+                                              { 360, 640, 640 },
+                                              { 1, std::nullopt, 320 },
+                                              { fullCaps.maxWidth + 1, fullCaps.maxHeight + 1, fullCaps.maxWidth } }) {
+        const auto other = makeBundle(engine, w, h);
+        ASSERT_TRUE(other);
+        EXPECT_EQ(other.value()->GetCapabilities().maxWidth, expectedMaxW);
+    }
 }
 
 TEST_F(UnitTestModelBundleInBackground, CreatesSessionsLargestFirst)
@@ -831,4 +963,81 @@ TEST_F(UnitTestModelBundleInBackground, CancelsQueuedSessionsOnShutdown)
     const auto creations = m_engine.GetCreations();
     ASSERT_EQ(creations.size(), 1u);
     EXPECT_TRUE(creations.front().name.starts_with(largest + "/")) << creations.front().name;
+}
+
+TEST_F(UnitTestModelBundleInBackground, UnloadsDuringBlockedCreationAndReloads)
+{
+    const auto largest = LargestModelId();
+    const auto smallest = SmallestModelId();
+    ASSERT_NE(largest, smallest);
+    const auto numSessions = NumSessions(m_bundle->GetManifest());
+
+    m_engine.Block(largest + "/");
+    m_bundle->PreloadSessionsInBackground();
+    ASSERT_TRUE(m_engine.WaitUntilBlocked());
+
+    // A waiter blocked on a queued session gets operation_cancelled when UnloadSessions() cancels and drains preload
+    auto requestStarted = std::promise<void>{};
+    auto request = std::async(std::launch::async, [&] {
+        requestStarted.set_value();
+        return m_bundle->GetInferenceSession(smallest, ModelPartId::DECODER);
+    });
+    requestStarted.get_future().wait();
+    EXPECT_EQ(request.wait_for(std::chrono::milliseconds(200)), std::future_status::timeout);
+
+    auto unloadStarted = std::promise<void>{};
+    auto unload = std::async(std::launch::async, [&] {
+        unloadStarted.set_value();
+        m_bundle->UnloadSessions();
+    });
+    unloadStarted.get_future().wait();
+    EXPECT_EQ(unload.wait_for(std::chrono::milliseconds(200)), std::future_status::timeout);
+
+    m_engine.Release();
+    unload.get();
+    const auto cancelled = request.get();
+    ASSERT_FALSE(cancelled);
+    EXPECT_EQ(cancelled.error(), make_error_code(Error::operation_cancelled));
+    EXPECT_EQ(m_engine.GetLiveSessions(), 0);
+    EXPECT_EQ(m_engine.GetCreations().size(), 1u);
+
+    // Reload all sessions, then unload live cached sessions and verify they are destroyed
+    m_engine.Block("");
+    {
+        const auto reloaded = m_bundle->GetInferenceSession(smallest, ModelPartId::DECODER);
+        ASSERT_TRUE(reloaded) << reloaded.error().message();
+        ASSERT_EQ(m_engine.GetCreations(1 + numSessions).size(), 1 + numSessions);
+        EXPECT_EQ(m_engine.GetLiveSessions(), static_cast<int>(numSessions));
+    }
+    m_bundle->UnloadSessions();
+    EXPECT_EQ(m_engine.GetLiveSessions(), 0);
+}
+
+TEST_F(UnitTestModelBundleInBackground, RetriesFailedSessionAfterUnload)
+{
+    const auto smallest = SmallestModelId();
+    const auto largest = LargestModelId();
+    const auto numSessions = NumSessions(m_bundle->GetManifest());
+
+    m_engine.Fail(DecoderSessionName(smallest));
+    const auto failed = m_bundle->GetInferenceSession(smallest, ModelPartId::DECODER);
+    ASSERT_FALSE(failed);
+    EXPECT_EQ(failed.error(), make_error_code(Error::general_failure));
+
+    // Unrelated sessions still succeed in the same preload
+    {
+        const auto sibling = m_bundle->GetInferenceSession(largest, ModelPartId::ENCODER);
+        ASSERT_TRUE(sibling) << sibling.error().message();
+    }
+
+    m_bundle->UnloadSessions();
+    EXPECT_EQ(m_engine.GetFailedCreations(), 1);
+    EXPECT_EQ(m_engine.GetLiveSessions(), 0);
+    const auto creationsBeforeReload = m_engine.GetCreations().size();
+
+    m_engine.Fail("");
+    const auto reloaded = m_bundle->GetInferenceSession(smallest, ModelPartId::DECODER);
+    ASSERT_TRUE(reloaded) << reloaded.error().message();
+    ASSERT_EQ(m_engine.GetCreations(creationsBeforeReload + numSessions).size(), creationsBeforeReload + numSessions);
+    EXPECT_EQ(m_engine.GetLiveSessions(), static_cast<int>(numSessions));
 }

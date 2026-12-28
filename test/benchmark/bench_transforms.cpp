@@ -136,9 +136,9 @@ static void BM_OutputTransformerLandscape(benchmark::State& state)
     const int height = 540;
     Tensor<uint16_t, 3> modelOutput({ 3, 544, 960 });
 
-    OutputTransformer<mlvc_f16_t> outputTransformer{ TensorLayout::NCHW };
+    OutputTransformer outputTransformer{ TensorLayout::NCHW };
     for (auto _ : state) {
-        auto res = outputTransformer.Transform(modelOutput, width, height, { 0, 0, 0, 8 }, false);
+        auto res = outputTransformer.Transform(modelOutput, width, height, { 0, 0, 0, 4 }, false);
         (void)res;
     }
 }
@@ -150,13 +150,44 @@ static void BM_OutputTransformerPortrait(benchmark::State& state)
     const int height = 960;
     Tensor<uint16_t, 3> modelOutput({ 3, 544, 960 });
 
-    OutputTransformer<mlvc_f16_t> outputTransformer{ TensorLayout::NCHW };
+    OutputTransformer outputTransformer{ TensorLayout::NCHW };
     for (auto _ : state) {
-        auto res = outputTransformer.Transform(modelOutput, width, height, { 0, 0, 0, 8 }, true);
+        auto res = outputTransformer.Transform(modelOutput, width, height, { 0, 0, 0, 4 }, true);
         (void)res;
     }
 }
 BENCHMARK(BM_OutputTransformerPortrait);
+
+static void BM_InputTransformerNv12(benchmark::State& state, const int width, const int height)
+{
+    const int modelWidth = 960;
+    const int modelHeight = 544;
+    std::vector<std::byte> bytes(height * width * 3 / 2, std::byte(128));
+    Nv12FrameView frame{ width, height, bytes };
+    Tensor<uint8_t, 3> output({ 1, modelHeight * 3 / 2, modelWidth });
+
+    InputTransformer inputTransformer{ TensorLayout::NCHW };
+    for (auto _ : state) {
+        auto res = inputTransformer.Transform(frame, modelWidth, modelHeight, output);
+        benchmark::DoNotOptimize(res);
+        benchmark::ClobberMemory();
+    }
+}
+BENCHMARK_CAPTURE(BM_InputTransformerNv12, Landscape, 960, 540)->Name("BM_InputTransformerNv12Landscape");
+BENCHMARK_CAPTURE(BM_InputTransformerNv12, Portrait, 540, 960)->Name("BM_InputTransformerNv12Portrait");
+
+static void BM_OutputTransformerNv12(benchmark::State& state, const int width, const int height, const bool transposeFlag)
+{
+    Tensor<uint8_t, 3> modelOutput({ 1, 544 * 3 / 2, 960 });
+
+    OutputTransformer outputTransformer{ TensorLayout::NCHW };
+    for (auto _ : state) {
+        auto res = outputTransformer.Transform(modelOutput, width, height, { 0, 0, 0, 4 }, transposeFlag);
+        benchmark::DoNotOptimize(res);
+    }
+}
+BENCHMARK_CAPTURE(BM_OutputTransformerNv12, Landscape, 960, 540, false)->Name("BM_OutputTransformerNv12Landscape");
+BENCHMARK_CAPTURE(BM_OutputTransformerNv12, Portrait, 540, 960, true)->Name("BM_OutputTransformerNv12Portrait");
 
 // ------------------------------------------------------------
 // Float16 / Int32 conversions

@@ -18,6 +18,7 @@
 #include <span>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace libmlvc {
@@ -32,6 +33,7 @@ class ModelBundle {
 public:
     static expected<std::unique_ptr<ModelBundle>> Create(IInferenceEngine& engine, ThreadPool* sessionCreationPool,
                                                          std::span<const std::byte> bundleBlob, bool enableModelCache,
+                                                         std::optional<int> maxFrameWidth, std::optional<int> maxFrameHeight,
                                                          SessionPreloadMode sessionPreloadMode, CancelToken cancelToken,
                                                          const InitializeProgressCallback& progressCallback);
     ModelBundle(const ModelBundle&) = delete;
@@ -55,8 +57,11 @@ public:
     expected<std::shared_ptr<const BitEstimatorPmf>> GetBitEstimatorPmf(const std::string& modelId) const;
     expected<InferenceSessionPtr> GetInferenceSession(const std::string& modelId, ModelPartId partId) const;
 
-    // Queues the creation of every session not queued yet; failures aren't retried
+    // Queues the creation of every session not queued yet; failures aren't retried until UnloadSessions()
     void PreloadSessionsInBackground() const;
+
+    // Cancels queued creations, waits for any in-flight creation, and unloads all cached sessions (no-op for AT_INIT)
+    void UnloadSessions() const;
 
 private:
     using BundleFiles = std::unordered_map<std::string, std::span<const std::byte>>;
@@ -79,16 +84,19 @@ private:
     bool m_enableModelCache{};
     SessionPreloadMode m_sessionPreloadMode{};
     BundleManifest m_manifest{};
+    std::unordered_set<std::string> m_enabledModelIds;
     BundleFiles m_bundleFiles;
     std::unordered_map<std::string, std::shared_ptr<const GaussianCoderPmf>> m_gaussianPmfs;
     std::unordered_map<std::string, std::shared_ptr<const BitEstimatorPmf>> m_bitEstimatorPmfs;
     std::unordered_map<std::string, std::shared_ptr<const ScaleDecoderData>> m_scaleDecoderData;
     mutable std::map<std::pair<std::string, ModelPartId>, SessionSlot> m_inferenceSessions;
-    mutable std::mutex m_inferenceSessionsMutex;  // Guards the map and the slots' tasks
+    mutable CancelToken m_preloadCancel;
+    mutable std::mutex m_inferenceSessionsMutex;  // Guards m_inferenceSessions, the slots' tasks, and m_preloadCancel
 
     ModelBundle(IInferenceEngine& engine, ThreadPool* sessionCreationPool, bool enableModelCache,
                 SessionPreloadMode sessionPreloadMode);
-    expected<void> Initialize(std::span<const std::byte> bundleBlob, CancelToken cancelToken,
+    expected<void> Initialize(std::span<const std::byte> bundleBlob, std::optional<int> maxFrameWidth,
+                              std::optional<int> maxFrameHeight, CancelToken cancelToken,
                               const InitializeProgressCallback& progressCallback);
     expected<void> LoadScaleDecoderData(const BundleFiles& files);
     expected<void> LoadPmfs(const BundleFiles& files);

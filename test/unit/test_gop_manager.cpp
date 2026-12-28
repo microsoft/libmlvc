@@ -531,14 +531,17 @@ TEST(UnitTestGopTracker, ComputeFrameInfo_AllCases)
         EXPECT_EQ(info.predictionChainLength, 1);
     }
 
-    // Stored chain at int::max-1 -> (max-1)+1 = max; saturating boundary, no signed-overflow UB.
+    // Stored chain at int::max-1 and int::max saturate without signed-overflow UB.
     {
-        SCOPED_TRACE("P_FRAME stored max-1 boundary");
+        SCOPED_TRACE("P_FRAME stored max-1 and max boundaries");
         GopTracker gop;
         gop.Update(MakeFrameInfo(FrameType::P_FRAME, /*frameIdx=*/1, /*ref=*/0, /*temporalId=*/0, /*gopIdx=*/1,
                                  /*chain=*/std::numeric_limits<int>::max() - 1));
-        const auto info = gop.ComputeFrameInfo(MakeData(FrameType::P_FRAME, /*curFrameIdx=*/2, /*ref=*/1));
-        EXPECT_EQ(info.predictionChainLength, std::numeric_limits<int>::max());
+        const auto info1 = gop.ComputeFrameInfo(MakeData(FrameType::P_FRAME, /*curFrameIdx=*/2, /*ref=*/1));
+        EXPECT_EQ(info1.predictionChainLength, std::numeric_limits<int>::max());
+        gop.Update(info1);
+        const auto info2 = gop.ComputeFrameInfo(MakeData(FrameType::P_FRAME, /*curFrameIdx=*/3, /*ref=*/2));
+        EXPECT_EQ(info2.predictionChainLength, std::numeric_limits<int>::max());
     }
 }
 
@@ -590,5 +593,19 @@ TEST(UnitTestGopTracker, HistoryManagement)
         gop.Update(MakeFrameInfo(FrameType::P_FRAME, /*frameIdx=*/5, /*ref=*/0, /*temporalId=*/0, /*gopIdx=*/0,
                                  /*chain=*/99));
         EXPECT_EQ(ProbeChain(gop, /*ref=*/5), 100);
+    }
+
+    {
+        SCOPED_TRACE("History capped at 1 << FRAME_IDX_BITS");
+        GopTracker gop;
+        constexpr int kCap = 1 << FRAME_IDX_BITS;
+        for (int i = 0; i < kCap + 4; ++i) {
+            gop.Update(MakeFrameInfo(FrameType::P_FRAME, /*frameIdx=*/i, /*ref=*/i - 1, /*temporalId=*/0, /*gopIdx=*/i,
+                                     /*chain=*/i));
+        }
+        EXPECT_EQ(ProbeChain(gop, /*ref=*/0), std::numeric_limits<int>::max());
+        EXPECT_EQ(ProbeChain(gop, /*ref=*/3), std::numeric_limits<int>::max());
+        EXPECT_EQ(ProbeChain(gop, /*ref=*/4), 5);
+        EXPECT_EQ(ProbeChain(gop, /*ref=*/kCap + 3), kCap + 4);
     }
 }

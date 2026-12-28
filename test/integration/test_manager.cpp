@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+#include "libmlvc/codec/codec.hpp"
 #include "libmlvc/codec/manager.hpp"
 #include "libmlvc/common/macros.hpp"
 #include "support/test_config.hpp"
@@ -8,6 +9,10 @@
 #include <libmlvc/libmlvc.hpp>
 
 #include <gtest/gtest.h>
+
+#if defined(MLVC_PLATFORM_WINCLASSIC)
+    #include <Windows.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -487,28 +492,116 @@ TEST_F(ManagerTests, ReusesOnDemandSessions)
     ASSERT_TRUE(again) << again.error().message();
     EXPECT_EQ(again.value(), sessions.front());
 
-    const auto encoderSession = manager->GetInferenceSession(m_mlvcVersion, modelId.value(), ModelPartId::ENCODER);
-    ASSERT_TRUE(encoderSession) << encoderSession.error().message();
-    EXPECT_NE(encoderSession.value(), sessions.front());
+    // Default SessionUnloadMode::NEVER keeps cached sessions alive after all codecs are destroyed
+    EXPECT_EQ(manager->GetInfo().sessionUnloadMode, SessionUnloadMode::NEVER);
+    std::weak_ptr<IInferenceSession> weakSession;
+    {
+        const auto encoderSession = manager->GetInferenceSession(m_mlvcVersion, modelId.value(), ModelPartId::ENCODER);
+        ASSERT_TRUE(encoderSession) << encoderSession.error().message();
+        EXPECT_NE(encoderSession.value(), sessions.front());
+        weakSession = encoderSession.value();
+    }
+    auto config = manager->GetDefaultEncoderConfig(m_mlvcVersion);
+    ASSERT_TRUE(config) << config.error().message();
+    {
+        auto encoder = manager->CreateEncoder(config.value());
+        ASSERT_TRUE(encoder) << encoder.error().message();
+        auto decoder = manager->CreateDecoder();
+        ASSERT_TRUE(decoder) << decoder.error().message();
+    }
+    EXPECT_FALSE(weakSession.expired());
 }
 
 TEST_F(ManagerTests, CreatesSessionsInBackground)
 {
     auto params = m_managerParams;
     params.sessionPreloadMode = SessionPreloadMode::ON_FIRST_USE;
+    params.sessionUnloadMode = SessionUnloadMode::ON_IDLE;
     const auto manager = std::make_shared<MlvcManagerImpl>(params);
     ASSERT_TRUE(manager->Initialize({}, std::array{ m_mlvcVersion }));
     EXPECT_EQ(manager->GetInfo().sessionPreloadMode, SessionPreloadMode::ON_FIRST_USE);
+    EXPECT_EQ(manager->GetInfo().sessionUnloadMode, SessionUnloadMode::ON_IDLE);
 
+    std::string modelId;
     for (const auto& [width, height] : { std::pair{ 320, 180 }, std::pair{ 640, 360 } }) {
-        const auto modelId = manager->GetOptimalModelId(m_mlvcVersion, width, height);
-        ASSERT_TRUE(modelId) << modelId.error().message();
-        const auto session = manager->GetInferenceSession(m_mlvcVersion, modelId.value(), ModelPartId::DECODER);
+        const auto optimalId = manager->GetOptimalModelId(m_mlvcVersion, width, height);
+        ASSERT_TRUE(optimalId) << optimalId.error().message();
+        modelId = optimalId.value();
+        const auto session = manager->GetInferenceSession(m_mlvcVersion, modelId, ModelPartId::DECODER);
         ASSERT_TRUE(session) << session.error().message();
-        const auto again = manager->GetInferenceSession(m_mlvcVersion, modelId.value(), ModelPartId::DECODER);
+        const auto again = manager->GetInferenceSession(m_mlvcVersion, modelId, ModelPartId::DECODER);
         ASSERT_TRUE(again) << again.error().message();
         EXPECT_EQ(again.value(), session.value());
     }
+
+    // Verify ON_IDLE unloads cached sessions once the last codec is destroyed and reloads on next use
+    auto config = manager->GetDefaultEncoderConfig(m_mlvcVersion);
+    ASSERT_TRUE(config) << config.error().message();
+    config.value().SetSize(320, 180);
+    auto invalidConfig = config.value();
+    invalidConfig.SetSize(321, 180);
+    const auto frameBytes = std::vector<std::byte>(320 * 180 * 3 / 2, std::byte{ 128 });
+    const auto expectQnnHtpLoaded = [&](const bool loaded) {
+#if defined(MLVC_PLATFORM_WINCLASSIC)
+        if (manager->GetInfo().computeUnit == ComputeUnit::NPU
+            && manager->GetInfo().onnxExecutionProvider == OnnxExecutionProvider::QNN) {
+            EXPECT_EQ(GetModuleHandleW(L"QnnHtp.dll") != nullptr, loaded);
+        }
+#else
+        (void)loaded;
+#endif
+    };
+    std::weak_ptr<IInferenceSession> weakSession;
+    {
+        auto encoder = manager->CreateEncoder(config.value());
+        ASSERT_TRUE(encoder) << encoder.error().message();
+        auto decoder = manager->CreateDecoder();
+        ASSERT_TRUE(decoder) << decoder.error().message();
+        ASSERT_TRUE(encoder.value()->Encode(Nv12FrameView{ 320, 180, frameBytes }, EncodeParams{}));
+        {
+            const auto session = manager->GetInferenceSession(m_mlvcVersion, modelId, ModelPartId::ENCODER);
+            ASSERT_TRUE(session) << session.error().message();
+            weakSession = session.value();
+        }
+        expectQnnHtpLoaded(true);
+        encoder.value().reset();
+        EXPECT_FALSE(weakSession.expired());
+        // Failed initialization rolls back its handle without unloading while decoder is still active
+        EXPECT_FALSE(manager->CreateEncoder(invalidConfig));
+        EXPECT_FALSE(weakSession.expired());
+    }
+    EXPECT_TRUE(weakSession.expired());
+    expectQnnHtpLoaded(false);
+    // Failed initialization while idle leaves active count at zero
+    EXPECT_FALSE(manager->CreateEncoder(invalidConfig));
+    expectQnnHtpLoaded(false);
+
+    // Verify reload and unloading when an encoder holding a live session is the last codec destroyed
+    const auto smallModelId = manager->GetOptimalModelId(m_mlvcVersion, 320, 180);
+    ASSERT_TRUE(smallModelId) << smallModelId.error().message();
+    {
+        auto encoder = manager->CreateEncoder(config.value());
+        ASSERT_TRUE(encoder) << encoder.error().message();
+        ASSERT_TRUE(encoder.value()->Encode(Nv12FrameView{ 320, 180, frameBytes }, EncodeParams{}));
+        {
+            const auto reloaded = manager->GetInferenceSession(m_mlvcVersion, smallModelId.value(), ModelPartId::ENCODER);
+            ASSERT_TRUE(reloaded) << reloaded.error().message();
+            weakSession = reloaded.value();
+        }
+        EXPECT_FALSE(weakSession.expired());
+    }
+    EXPECT_TRUE(weakSession.expired());
+    expectQnnHtpLoaded(false);
+}
+
+TEST_F(ManagerTests, IgnoresOnIdleUnloadWithAtInitPreload)
+{
+    auto params = m_managerParams;
+    params.sessionPreloadMode = SessionPreloadMode::AT_INIT;
+    params.sessionUnloadMode = SessionUnloadMode::ON_IDLE;
+    const auto manager = std::make_shared<MlvcManagerImpl>(params);
+    EXPECT_EQ(manager->GetInfo().sessionPreloadMode, SessionPreloadMode::AT_INIT);
+    EXPECT_EQ(manager->GetInfo().sessionUnloadMode, SessionUnloadMode::NEVER);
 }
 
 TEST_F(ManagerTests, CodecsRunWithPowerPreferences)
@@ -549,10 +642,19 @@ TEST_F(ManagerTests, CreateFromBlobs)
     auto bundleBytes = ReadCompatibleBundleFixture(info, m_mlvcVersion);
     ASSERT_TRUE(bundleBytes) << bundleBytes.error().message();
 
-    auto manager =
-        MlvcManager::CreateFromBlobs(m_managerParams, std::array{ std::span<const std::byte>{ bundleBytes.value() } });
+    auto badParams = m_managerParams;
+    badParams.maxFrameWidth = 0;
+    EXPECT_FALSE(MlvcManager::CreateFromDirectory(badParams, {}, std::array{ m_mlvcVersion }));
+    EXPECT_FALSE(MlvcManager::CreateFromBlobs(badParams, std::array{ std::span<const std::byte>{ bundleBytes.value() } }));
+
+    auto params = m_managerParams;
+    params.maxFrameWidth = 640;
+    auto manager = MlvcManager::CreateFromBlobs(params, std::array{ std::span<const std::byte>{ bundleBytes.value() } });
     ASSERT_TRUE(manager) << manager.error().message();
     ASSERT_EQ(manager.value().GetAvailableVersions(), std::vector{ m_mlvcVersion });
+    const auto caps = manager.value().GetCapabilities(m_mlvcVersion);
+    ASSERT_TRUE(caps) << caps.error().message();
+    EXPECT_EQ(caps->maxWidth, 640);
 
     // The manager doesn't need the blobs after it's created
     std::ranges::fill(bundleBytes.value(), std::byte{ 0 });
